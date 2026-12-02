@@ -1,0 +1,9 @@
+name = "primeleads"
+compatibility_date = "2026-01-31"
+compatibility_flags = ["nodejs_compat"]
+pages_build_output_dir = "dist"
+
+[[kv_namespaces]]
+binding = "DEMOS"
+id = "<your-kv-namespace-id>"
+preview_id = "<your-preview-kv-id>"

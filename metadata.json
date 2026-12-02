@@ -1,0 +1,8 @@
+{
+  "name": "PrimeLeads",
+  "description": "Lead intelligence, brand-matched demo website generator, and cold outreach engine for solo freelance web developers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
