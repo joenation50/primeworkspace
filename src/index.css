@@ -8,6 +8,12 @@
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
   }
 
+  html,
+  body {
+    max-width: 100%;
+    overflow-x: clip;
+  }
+
   body {
     font-family: var(--font-body);
     -webkit-tap-highlight-color: transparent;
@@ -29,11 +35,9 @@
 @keyframes pageReveal {
   0% {
     opacity: 0;
-    transform: translate3d(0, 10px, 0) scale(0.996);
   }
   100% {
     opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
@@ -55,19 +59,19 @@
 }
 
 .animate-page-enter {
-  animation: pageReveal 300ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: pageReveal 220ms ease-out both;
 }
 
 .animate-stagger-1 {
-  animation: pageReveal 380ms cubic-bezier(0.16, 1, 0.3, 1) 40ms both;
+  animation: pageReveal 280ms ease-out 30ms both;
 }
 
 .animate-stagger-2 {
-  animation: pageReveal 400ms cubic-bezier(0.16, 1, 0.3, 1) 100ms both;
+  animation: pageReveal 300ms ease-out 80ms both;
 }
 
 .animate-stagger-3 {
-  animation: pageReveal 420ms cubic-bezier(0.16, 1, 0.3, 1) 170ms both;
+  animation: pageReveal 320ms ease-out 130ms both;
 }
 
 .animate-login-float {

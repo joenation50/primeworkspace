@@ -89,51 +89,59 @@ export async function runWebsiteAudit(params: {
   const fetchSite = async () => {
     const start = Date.now();
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
-    const res = await fetch(targetUrl, {
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'PrimeLeads/1.0 (+https://primeleads.app)',
-        Accept: 'text/html,application/xhtml+xml',
-      },
-      redirect: 'follow',
-    });
-    clearTimeout(timer);
-    const responseTimeMs = Date.now() - start;
-    const html = (await res.text()).slice(0, 200_000);
-    return {
-      ok: res.ok,
-      statusCode: res.status,
-      finalUrl: res.url || targetUrl,
-      responseTimeMs,
-      headers: res.headers,
-      html,
-    };
+    const timer = setTimeout(() => controller.abort(), 4500);
+    try {
+      const res = await fetch(targetUrl, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'PrimeLeads/1.0 (+https://primeleads.app)',
+          Accept: 'text/html,application/xhtml+xml',
+        },
+        redirect: 'follow',
+      });
+      const responseTimeMs = Date.now() - start;
+      const html = (await res.text()).slice(0, 200_000);
+      return {
+        ok: res.ok,
+        statusCode: res.status,
+        finalUrl: res.url || targetUrl,
+        responseTimeMs,
+        headers: res.headers,
+        html,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
   };
 
   const fetchRdap = async () => {
     if (!domain) return null;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
-    const res = await fetch(`https://rdap.org/domain/${encodeURIComponent(domain)}`, {
-      signal: controller.signal,
-      headers: { 'User-Agent': 'PrimeLeads/1.0' },
-    });
-    clearTimeout(timer);
-    if (!res.ok) return null;
-    const json = (await res.json()) as {
-      events?: Array<{ eventAction?: string; eventDate?: string }>;
-      entities?: Array<{ vcardArray?: unknown[] }>;
-    };
-    const reg = json.events?.find((e) => e.eventAction === 'registration');
-    return {
-      createdAt: reg?.eventDate ? reg.eventDate.slice(0, 10) : null,
-    };
+    const timer = setTimeout(() => controller.abort(), 2500);
+    try {
+      const res = await fetch(`https://rdap.org/domain/${encodeURIComponent(domain)}`, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'PrimeLeads/1.0' },
+      });
+      if (!res.ok) return null;
+      const json = (await res.json()) as {
+        events?: Array<{ eventAction?: string; eventDate?: string }>;
+        entities?: Array<{ vcardArray?: unknown[] }>;
+      };
+      const reg = json.events?.find((e) => e.eventAction === 'registration');
+      return {
+        createdAt: reg?.eventDate ? reg.eventDate.slice(0, 10) : null,
+      };
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
   };
 
   const fetchPsi = async () => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6000);
+    const timer = setTimeout(() => controller.abort(), 2800);
     try {
       const keyParam = params.psiKey ? `&key=${encodeURIComponent(params.psiKey)}` : '';
       const res = await fetch(

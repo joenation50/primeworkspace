@@ -8,6 +8,10 @@ import {
   X,
 } from 'lucide-react';
 import { sanitizeHtmlForStudioPreview } from '../lib/preview-sanitize';
+import {
+  injectVisualInspectorScript,
+  type InspectedElementData,
+} from '../lib/studio-ide';
 
 export type PreviewDeviceMode = 'desktop' | 'tablet' | 'mobile';
 
@@ -17,6 +21,7 @@ interface ScaledIframeProps {
   title: string;
   maxHeightPx?: number;
   allowFullHeight?: boolean;
+  inspectMode?: boolean;
 }
 
 const DEVICE_WIDTHS: Record<PreviewDeviceMode, number> = {
@@ -31,6 +36,7 @@ function ScaledIframe({
   title,
   maxHeightPx = 560,
   allowFullHeight = false,
+  inspectMode = false,
 }: ScaledIframeProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = useState<number>(
@@ -68,7 +74,10 @@ function ScaledIframe({
     : proportionalMax;
   const virtualHeight = Math.round(boxHeight / scale);
 
-  const safeHtml = useMemo(() => sanitizeHtmlForStudioPreview(html), [html]);
+  const safeHtml = useMemo(() => {
+    const sanitized = sanitizeHtmlForStudioPreview(html);
+    return inspectMode ? injectVisualInspectorScript(sanitized) : sanitized;
+  }, [html, inspectMode]);
 
   return (
     <div
@@ -84,7 +93,7 @@ function ScaledIframe({
         }}
       >
         <iframe
-          key={`${title}-${device}`}
+          key={`${title}-${device}-${inspectMode ? 'inspect' : 'view'}`}
           title={title}
           srcDoc={safeHtml}
           sandbox="allow-scripts allow-forms allow-modals allow-popups"
@@ -109,6 +118,9 @@ interface InteractivePreviewCanvasProps {
   liveUrl?: string;
   onOpenCode?: () => void;
   extraHeaderAction?: React.ReactNode;
+  inspectMode?: boolean;
+  onSelectElement?: (data: InspectedElementData) => void;
+  maxHeightPx?: number;
 }
 
 export function InteractivePreviewCanvas({
@@ -118,8 +130,27 @@ export function InteractivePreviewCanvas({
   onDeviceChange,
   liveUrl,
   extraHeaderAction,
+  inspectMode = false,
+  onSelectElement,
+  maxHeightPx = 540,
 }: InteractivePreviewCanvasProps) {
   const [modalOpen, setModalOpen] = useState(false);
+
+  useEffect(() => {
+    if (!inspectMode || !onSelectElement) return;
+    const onMessage = (ev: MessageEvent) => {
+      if (
+        ev.data &&
+        typeof ev.data === 'object' &&
+        ev.data.type === 'pw-inspect-select' &&
+        ev.data.payload
+      ) {
+        onSelectElement(ev.data.payload as InspectedElementData);
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [inspectMode, onSelectElement]);
 
   const openExternalTab = (targetUrl: string) => {
     const a = document.createElement('a');
@@ -156,6 +187,11 @@ export function InteractivePreviewCanvas({
             <span className="text-[11px] font-mono text-slate-500 tabular-nums shrink-0">
               {DEVICE_WIDTHS[device]}px
             </span>
+            {inspectMode && (
+              <span className="text-[11px] font-semibold text-blue-600 dark:text-blue-400">
+                Click any element to edit
+              </span>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
@@ -173,7 +209,13 @@ export function InteractivePreviewCanvas({
 
         {/* Scaled Viewport Frame */}
         <div className="p-2.5 sm:p-3.5">
-          <ScaledIframe html={html} device={device} title={title} maxHeightPx={540} />
+          <ScaledIframe
+            html={html}
+            device={device}
+            title={title}
+            maxHeightPx={maxHeightPx}
+            inspectMode={inspectMode}
+          />
         </div>
 
         {/* Clickable Bottom Tap Bar for instant Interactive Fullscreen Popup */}

@@ -535,6 +535,10 @@ export interface SettingItem {
 export interface UserSettings {
   myName: string;
   agencyName: string;
+  agencyLogo?: string;
+  agencyEmail?: string;
+  agencyAddress?: string;
+  paymentInstructions?: string;
   serviceDescription: string;
   myWhatsApp: string;
   signature: string;
@@ -603,3 +607,133 @@ export interface SearchLeadResult {
   sourceProvider?: 'osm' | 'google_maps' | 'web' | 'multi';
   whatsappCheck?: WhatsAppCheckInfo;
 }
+
+export type StudioBlockCategory =
+  | 'hero'
+  | 'navbar'
+  | 'pricing'
+  | 'services'
+  | 'testimonials'
+  | 'faq'
+  | 'cta'
+  | 'footer'
+  | 'custom';
+
+export interface StudioComponentBlock {
+  id?: number;
+  name: string;
+  category: StudioBlockCategory;
+  description: string;
+  html: string;
+  createdAt: number;
+}
+
+export interface StudioAsset {
+  id?: number;
+  name: string;
+  role: NamedBuilderImage['role'];
+  dataUrl: string;
+  createdAt: number;
+}
+
+export type BillingCycle = 'one_time' | 'monthly' | 'yearly';
+
+export type InvoiceStatus = 'draft' | 'sent' | 'deposit_paid' | 'paid' | 'overdue';
+
+export interface InvoiceLineItem {
+  item: string;
+  scope?: string;
+  amount: number;
+}
+
+export interface InvoiceRecord {
+  id?: number;
+  invoiceNumber: string;
+  leadId?: number | null;
+  clientName: string;
+  clientEmail?: string;
+  currency: string;
+  subtotal: number;
+  depositAmount?: number;
+  amountPaid?: number;
+  total: number;
+  lineItems: InvoiceLineItem[];
+  billingCycle?: BillingCycle;
+  agreedRenewalFor?: string;
+  renewalDate?: number | null;
+  domainName?: string;
+  paymentLink?: string;
+  paymentTerms?: string;
+  notes?: string;
+  marketerUsername?: string;
+  commissionPct?: number;
+  commissionAmount?: number;
+  commissionPaid?: boolean;
+  status: InvoiceStatus;
+  dueAt: number;
+  paidAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type RetainerStatus = 'active' | 'paused' | 'cancelled';
+
+export interface RetainerPlan {
+  id?: number;
+  leadId?: number | null;
+  clientName: string;
+  clientEmail?: string;
+  planName: string;
+  billingCycle?: 'monthly' | 'yearly';
+  agreedRenewalFor?: string;
+  currency: string;
+  monthlyAmount: number;
+  billingDay: number;
+  paymentLink?: string;
+  domainName?: string;
+  domainRenewalAt?: number | null;
+  marketerUsername?: string;
+  commissionPct?: number;
+  status: RetainerStatus;
+  nextBillingAt: number;
+  lastBilledAt?: number | null;
+  notes?: string;
+  createdAt: number;
+}
+
+export type MonitorStatus = 'up' | 'degraded' | 'down' | 'unchecked';
+export type SiteLifecycleStatus = 'live' | 'staging' | 'maintenance' | 'paused';
+
+export interface MonitoredSite {
+  id?: number;
+  leadId?: number | null;
+  projectId?: number | null;
+  clientName: string;
+  url: string;
+  lifecycleStatus?: SiteLifecycleStatus;
+  domainExpiresAt?: number | null;
+  carePlan?: string;
+  billingCycle?: BillingCycle;
+  agreedRenewalFor?: string;
+  renewalAmount?: number;
+  currency?: string;
+  registrar?: string;
+  hostingProvider?: string;
+  techStack?: string;
+  sslAutoRenew?: boolean;
+  adminUrl?: string;
+  dnsNotes?: string;
+  agreedNotes?: string;
+  lastUpdatedAt?: number | null;
+  lastBackupAt?: number | null;
+  status: MonitorStatus;
+  lastStatusCode?: number | null;
+  lastLatencyMs?: number | null;
+  httpsValid?: boolean;
+  hasViewportMeta?: boolean;
+  pageTitle?: string;
+  lastError?: string;
+  lastCheckedAt?: number | null;
+  createdAt: number;
+}
+

@@ -31,6 +31,7 @@ import {
   askBackendHostingAssistant,
   clarifyWebsiteRequirements,
   coachProspectReply,
+  configureRuntimeGeminiEnv,
   editStudioWebsite,
   generateAiSwotAnalysis,
   generateDemoCopy,
@@ -44,7 +45,7 @@ import {
 import { fetchDemoImages } from './src/lib/images';
 import { searchLeadsOverpass, suggestLocations } from './src/lib/osm';
 import { publishToExternalHost, endExternalHostPreview } from './src/lib/ship';
-import { buildDataDrivenSwot } from './src/lib/swot';
+import { checkLiveWebsiteHealth } from './src/lib/agency-server';
 import type {
   BrandColorsConfig,
   BrandPalette,
@@ -237,6 +238,7 @@ function renderExpiredDemoHtml(myWhatsApp?: string): string {
 }
 
 async function startServer() {
+  configureRuntimeGeminiEnv(process.env);
   const app = express();
   app.use(express.json({ limit: '15mb' }));
 
@@ -535,19 +537,11 @@ async function startServer() {
         res.status(400).json({ error: 'Lead data is required.' });
         return;
       }
-      if (!process.env.GEMINI_API_KEY) {
-        res.json({ swot: buildDataDrivenSwot(leadData) });
-        return;
-      }
-      try {
-        const swot = await generateAiSwotAnalysis({
-          lead: leadData,
-          apiKey: process.env.GEMINI_API_KEY,
-        });
-        res.json({ swot });
-      } catch {
-        res.json({ swot: buildDataDrivenSwot(leadData) });
-      }
+      const swot = await generateAiSwotAnalysis({
+        lead: leadData,
+        apiKey: process.env.GEMINI_API_KEY,
+      });
+      res.json({ swot });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unable to generate insight summary';
       res.status(500).json({ error: message });
@@ -630,6 +624,7 @@ async function startServer() {
         attachedImages,
         additionalInfo,
         templateExample,
+        apiKey: process.env.GEMINI_API_KEY,
       });
 
       res.json(result);
@@ -687,6 +682,7 @@ async function startServer() {
         myServiceDescription:
           myServiceDescription ||
           'At PrimeWeb Designs, we build fast, mobile-first websites for local businesses.',
+        apiKey: process.env.GEMINI_API_KEY,
       });
 
       res.json(coaching);
@@ -894,6 +890,7 @@ async function startServer() {
               website: leadData?.website,
               customPrompt: `${customPrompt}${imageBriefNote}`,
               inspirationUrls: cleanInspirationUrls,
+              apiKey: process.env.GEMINI_API_KEY,
             })
           : analyzeInspirationUrls(cleanInspirationUrls).then((inspiration) => ({
               summary: '',
@@ -924,6 +921,7 @@ async function startServer() {
         researchHighlights: researchResult.highlights,
         researchSources: researchResult.sources,
         inspirationBrief: researchResult.inspiration?.summary,
+        apiKey: process.env.GEMINI_API_KEY,
       });
 
       const slug = nanoid(12);
@@ -1508,6 +1506,23 @@ async function startServer() {
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unable to answer question.';
       res.status(500).json({ error: message });
+    }
+  });
+
+  // 7d. Website Uptime & SSL Monitor Check
+  app.post('/api/monitor/check', async (req: Request, res: Response) => {
+    try {
+      const { url } = (req.body || {}) as { url?: string };
+      if (!url?.trim()) {
+        res.status(400).json({ error: 'Website URL is required.' });
+        return;
+      }
+      const report = await checkLiveWebsiteHealth(url);
+      res.json({ report });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Site health check failed.',
+      });
     }
   });
 

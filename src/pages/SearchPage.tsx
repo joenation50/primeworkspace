@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -141,11 +141,67 @@ export function SearchPage({ onNavigate }: SearchPageProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [verifyNotice, setVerifyNotice] = useState<string | null>(null);
-  const [rawResults, setRawResults] = useState<SearchLeadResult[]>([]);
-  const [lastQueryKey, setLastQueryKey] = useState<string>('');
-  const [marketGap, setMarketGap] = useState<MarketGap | null>(null);
-  const [similarLocations, setSimilarLocations] = useState<LocationSuggestion[]>([]);
-  const [resolvedLocation, setResolvedLocation] = useState<LocationSuggestion | null>(null);
+  const [rawResults, setRawResults] = useState<SearchLeadResult[]>(() => {
+    try {
+      const cached = sessionStorage.getItem('pl_last_search_v1');
+      if (cached) {
+        const parsed = JSON.parse(cached) as { rawResults?: SearchLeadResult[] };
+        return Array.isArray(parsed.rawResults) ? parsed.rawResults : [];
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+  const [lastQueryKey, setLastQueryKey] = useState<string>(() => {
+    try {
+      const cached = sessionStorage.getItem('pl_last_search_v1');
+      if (cached) {
+        const parsed = JSON.parse(cached) as { lastQueryKey?: string };
+        return parsed.lastQueryKey || '';
+      }
+    } catch {
+      // ignore
+    }
+    return '';
+  });
+  const [marketGap, setMarketGap] = useState<MarketGap | null>(() => {
+    try {
+      const cached = sessionStorage.getItem('pl_last_search_v1');
+      if (cached) {
+        const parsed = JSON.parse(cached) as { marketGap?: MarketGap | null };
+        return parsed.marketGap || null;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  });
+  const [similarLocations, setSimilarLocations] = useState<LocationSuggestion[]>(() => {
+    try {
+      const cached = sessionStorage.getItem('pl_last_search_v1');
+      if (cached) {
+        const parsed = JSON.parse(cached) as { similarLocations?: LocationSuggestion[] };
+        return Array.isArray(parsed.similarLocations) ? parsed.similarLocations : [];
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+  const [resolvedLocation, setResolvedLocation] = useState<LocationSuggestion | null>(() => {
+    try {
+      const cached = sessionStorage.getItem('pl_last_search_v1');
+      if (cached) {
+        const parsed = JSON.parse(cached) as { resolvedLocation?: LocationSuggestion | null };
+        return parsed.resolvedLocation || null;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  });
+  const [visibleCount, setVisibleCount] = useState<number>(40);
   const [auditingOsmId, setAuditingOsmId] = useState<string | null>(null);
   const [verifyingOsmId, setVerifyingOsmId] = useState<string | null>(null);
   const [copiedContactKey, setCopiedContactKey] = useState<string | null>(null);
@@ -162,82 +218,125 @@ export function SearchPage({ onNavigate }: SearchPageProps) {
     }
   };
 
-  const basePool = requireContact
-    ? rawResults.filter((item) => hasAnyLeadContact(item))
-    : rawResults;
-
-  const filterCounts = {
-    total: rawResults.length,
-    contactable: rawResults.filter((item) => hasAnyLeadContact(item)).length,
-    noWebsite: basePool.filter((item) => !item.hasWebsite).length,
-    outdatedOrNone: basePool.filter(
-      (item) => !item.hasWebsite || item.websiteStatus === 'outdated'
-    ).length,
-    phone: basePool.filter((item) => Boolean(item.phone)).length,
-    whatsapp: basePool.filter((item) =>
-      isWhatsAppReady(
-        item.whatsappCheck ||
-          checkPhoneWhatsApp({
-            phone: item.phone,
-            whatsappTagOrUrl: item.socials?.whatsapp,
-            countryCode: item.countryCode || countryCode,
+  useEffect(() => {
+    try {
+      if (rawResults.length > 0) {
+        sessionStorage.setItem(
+          'pl_last_search_v1',
+          JSON.stringify({
+            rawResults: rawResults.slice(0, 120),
+            lastQueryKey,
+            marketGap,
+            similarLocations,
+            resolvedLocation,
           })
-      )
-    ).length,
-    email: basePool.filter((item) => Boolean(item.email)).length,
-    socials: basePool.filter((item) =>
-      Boolean(
-        item.socials?.facebook ||
-          item.socials?.instagram ||
-          item.socials?.tiktok ||
-          item.socials?.linkedin ||
-          item.socials?.youtube
-      )
-    ).length,
-  };
+        );
+      }
+    } catch {
+      // ignore quota errors
+    }
+  }, [rawResults, lastQueryKey, marketGap, similarLocations, resolvedLocation]);
 
-  const results = basePool.filter((item) => {
-    if (noWebsite && item.hasWebsite) return false;
-    if (outdatedOnly && item.hasWebsite && item.websiteStatus !== 'outdated') return false;
-    if (hasPhone && !item.phone) return false;
-    if (whatsAppOnly) {
-      const wa =
-        item.whatsappCheck ||
-        checkPhoneWhatsApp({
-          phone: item.phone,
-          whatsappTagOrUrl: item.socials?.whatsapp,
-          countryCode: item.countryCode || countryCode,
-        });
-      if (!isWhatsAppReady(wa)) return false;
-    }
-    if (hasEmail && !item.email) return false;
-    if (
-      hasSocials &&
-      !item.socials?.facebook &&
-      !item.socials?.instagram &&
-      !item.socials?.tiktok &&
-      !item.socials?.linkedin &&
-      !item.socials?.youtube
-    ) {
-      return false;
-    }
-    if (resultQuery.trim()) {
-      const q = resultQuery.trim().toLowerCase();
-      const hay = `${item.name} ${item.category} ${item.address} ${item.city} ${item.postcode || ''} ${item.phone} ${item.email}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
-  });
+  const basePool = useMemo(
+    () =>
+      requireContact
+        ? rawResults.filter((item) => hasAnyLeadContact(item))
+        : rawResults,
+    [rawResults, requireContact]
+  );
+
+  const filterCounts = useMemo(
+    () => ({
+      total: rawResults.length,
+      contactable: rawResults.filter((item) => hasAnyLeadContact(item)).length,
+      noWebsite: basePool.filter((item) => !item.hasWebsite).length,
+      outdatedOrNone: basePool.filter(
+        (item) => !item.hasWebsite || item.websiteStatus === 'outdated'
+      ).length,
+      phone: basePool.filter((item) => Boolean(item.phone)).length,
+      whatsapp: basePool.filter((item) =>
+        isWhatsAppReady(
+          item.whatsappCheck ||
+            checkPhoneWhatsApp({
+              phone: item.phone,
+              whatsappTagOrUrl: item.socials?.whatsapp,
+              countryCode: item.countryCode || countryCode,
+            })
+        )
+      ).length,
+      email: basePool.filter((item) => Boolean(item.email)).length,
+      socials: basePool.filter((item) =>
+        Boolean(
+          item.socials?.facebook ||
+            item.socials?.instagram ||
+            item.socials?.tiktok ||
+            item.socials?.linkedin ||
+            item.socials?.youtube
+        )
+      ).length,
+    }),
+    [rawResults, basePool, countryCode]
+  );
+
+  const results = useMemo(
+    () =>
+      basePool.filter((item) => {
+        if (noWebsite && item.hasWebsite) return false;
+        if (outdatedOnly && item.hasWebsite && item.websiteStatus !== 'outdated') return false;
+        if (hasPhone && !item.phone) return false;
+        if (whatsAppOnly) {
+          const wa =
+            item.whatsappCheck ||
+            checkPhoneWhatsApp({
+              phone: item.phone,
+              whatsappTagOrUrl: item.socials?.whatsapp,
+              countryCode: item.countryCode || countryCode,
+            });
+          if (!isWhatsAppReady(wa)) return false;
+        }
+        if (hasEmail && !item.email) return false;
+        if (
+          hasSocials &&
+          !item.socials?.facebook &&
+          !item.socials?.instagram &&
+          !item.socials?.tiktok &&
+          !item.socials?.linkedin &&
+          !item.socials?.youtube
+        ) {
+          return false;
+        }
+        if (resultQuery.trim()) {
+          const q = resultQuery.trim().toLowerCase();
+          const hay = `${item.name} ${item.category} ${item.address} ${item.city} ${item.postcode || ''} ${item.phone} ${item.email}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      }),
+    [
+      basePool,
+      noWebsite,
+      outdatedOnly,
+      hasPhone,
+      whatsAppOnly,
+      hasEmail,
+      hasSocials,
+      resultQuery,
+      countryCode,
+    ]
+  );
 
   const { data: existingLeads = [] } = useDexieQuery(
     () => db.leads.toArray(),
     []
   );
 
-  const savedByOsmId = new Map<string, number>();
-  for (const l of existingLeads) {
-    if (l.id !== undefined) savedByOsmId.set(l.osmId, l.id);
-  }
+  const savedByOsmId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const l of existingLeads) {
+      if (l.id !== undefined) map.set(l.osmId, l.id);
+    }
+    return map;
+  }, [existingLeads]);
 
   useEffect(() => {
     const handleOutsideClick = (e: MouseEvent) => {
@@ -348,6 +447,7 @@ export function SearchPage({ onNavigate }: SearchPageProps) {
         throw new Error(data.error || 'Search failed');
       }
       setRawResults(data.leads || []);
+      setVisibleCount(40);
       setLastQueryKey(queryKey);
       setMarketGap(data.marketGap || null);
       setSimilarLocations(data.similarLocations || []);
@@ -516,6 +616,7 @@ export function SearchPage({ onNavigate }: SearchPageProps) {
 
   const handleVerifyRow = async (item: SearchLeadResult) => {
     setVerifyingOsmId(item.osmId);
+    setVerifyNotice(null);
     try {
       const res = await apiFetch('/api/leads/verify', {
         method: 'POST',
@@ -523,7 +624,10 @@ export function SearchPage({ onNavigate }: SearchPageProps) {
         body: JSON.stringify({ leadData: item }),
       });
       const data = await res.json();
-      if (!res.ok || !data.verified) return;
+      if (!res.ok || !data.verified) {
+        setVerifyNotice(data.error || 'Could not verify business details right now.');
+        return;
+      }
       const v = data.verified;
       if (v.quotaNotice) {
         setVerifyNotice(v.quotaNotice);
@@ -632,20 +736,9 @@ export function SearchPage({ onNavigate }: SearchPageProps) {
   const handleAuditAndSave = async (item: SearchLeadResult) => {
     setAuditingOsmId(item.osmId);
     try {
-      let audit: AuditReport | null = null;
-      if (item.website) {
-        const res = await apiFetch('/api/audit', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: item.website, leadData: item }),
-        });
-        const data = await res.json();
-        if (res.ok && data.audit) {
-          audit = data.audit;
-        }
-      }
-      const id = await saveLead(item, audit);
-      onNavigate(`/leads/${id}`);
+      const id = await saveLead(item);
+      // Open Lead Detail instantaneously; if the business has a website, auto-audit runs smoothly in background
+      onNavigate(item.website ? `/leads/${id}?autoAudit=1` : `/leads/${id}`);
     } finally {
       setAuditingOsmId(null);
     }
@@ -660,27 +753,36 @@ export function SearchPage({ onNavigate }: SearchPageProps) {
     }
   };
 
-  const sortedResults = [...results].sort((a, b) => {
-    if (sortBy === 'priority') {
-      const rank = (r: SearchLeadResult) =>
-        !r.hasWebsite ? 0 : r.websiteStatus === 'outdated' ? 1 : 2;
-      const diff = rank(a) - rank(b);
-      if (diff !== 0) return diff;
-      return (b.dataScore ?? 0) - (a.dataScore ?? 0);
-    }
-    if (sortBy === 'distance') {
-      return (a.distanceKm ?? 999) - (b.distanceKm ?? 999);
-    }
-    if (sortBy === 'quality') {
-      return (b.dataScore ?? 0) - (a.dataScore ?? 0);
-    }
-    if (sortBy === 'phone') {
-      const phoneRank = (r: SearchLeadResult) =>
-        isWhatsAppReady(r.whatsappCheck) ? 2 : r.phone ? 1 : 0;
-      return phoneRank(b) - phoneRank(a);
-    }
-    return a.name.localeCompare(b.name);
-  });
+  const sortedResults = useMemo(
+    () =>
+      [...results].sort((a, b) => {
+        if (sortBy === 'priority') {
+          const rank = (r: SearchLeadResult) =>
+            !r.hasWebsite ? 0 : r.websiteStatus === 'outdated' ? 1 : 2;
+          const diff = rank(a) - rank(b);
+          if (diff !== 0) return diff;
+          return (b.dataScore ?? 0) - (a.dataScore ?? 0);
+        }
+        if (sortBy === 'distance') {
+          return (a.distanceKm ?? 999) - (b.distanceKm ?? 999);
+        }
+        if (sortBy === 'quality') {
+          return (b.dataScore ?? 0) - (a.dataScore ?? 0);
+        }
+        if (sortBy === 'phone') {
+          const phoneRank = (r: SearchLeadResult) =>
+            isWhatsAppReady(r.whatsappCheck) ? 2 : r.phone ? 1 : 0;
+          return phoneRank(b) - phoneRank(a);
+        }
+        return a.name.localeCompare(b.name);
+      }),
+    [results, sortBy]
+  );
+
+  const displayedResults = useMemo(
+    () => sortedResults.slice(0, visibleCount),
+    [sortedResults, visibleCount]
+  );
 
   const unsavedCount = results.filter((r) => !savedByOsmId.has(r.osmId)).length;
   const unsavedNoSiteCount = results.filter(
@@ -1305,7 +1407,7 @@ export function SearchPage({ onNavigate }: SearchPageProps) {
           </div>
 
           <div className="divide-y divide-slate-100 dark:divide-slate-800">
-            {sortedResults.map((item) => {
+            {displayedResults.map((item) => {
               const savedId = savedByOsmId.get(item.osmId);
               const isAuditing = auditingOsmId === item.osmId;
               const isVerifying = verifyingOsmId === item.osmId;
@@ -1587,6 +1689,29 @@ export function SearchPage({ onNavigate }: SearchPageProps) {
               );
             })}
           </div>
+          {sortedResults.length > displayedResults.length && (
+            <div className="px-5 py-3.5 border-t border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 flex items-center justify-between gap-3">
+              <span className="text-xs text-slate-500 dark:text-slate-400">
+                Showing {displayedResults.length} of {sortedResults.length} businesses
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setVisibleCount((prev) => prev + 40)}
+                  className="min-h-[36px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Load 40 More
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVisibleCount(sortedResults.length)}
+                  className="min-h-[36px] px-3.5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-semibold cursor-pointer"
+                >
+                  Show All
+                </button>
+              </div>
+            </div>
+          )}
         </section>
       )}
     </div>

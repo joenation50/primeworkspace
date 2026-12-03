@@ -18,8 +18,10 @@ import {
   Loader2,
   MessageSquare,
   Monitor,
+  MousePointerClick,
   Paperclip,
   Plus,
+  Rocket,
   RotateCcw,
   Search,
   Send,
@@ -37,6 +39,13 @@ import {
   InteractivePreviewCanvas,
   type PreviewDeviceMode,
 } from '../components/InteractivePreviewCanvas';
+import {
+  StudioLibraryAndVault,
+  StudioSplitCodeEditor,
+  StudioVisualInspectorPanel,
+} from '../components/StudioIdeWorkspace';
+import { StudioLaunchCenter } from '../components/StudioLaunchCenter';
+import type { InspectedElementData } from '../lib/studio-ide';
 import { db, useDexieQuery } from '../lib/db';
 import { DESIGN_LANGUAGES } from '../lib/design-languages';
 import {
@@ -219,7 +228,10 @@ export function WebsiteBuilderPage({ onNavigate }: WebsiteBuilderPageProps) {
   const [engineLabel, setEngineLabel] = useState('');
   const [backendGuide, setBackendGuide] = useState<BackendGuideData | undefined>();
   const [previewDevice, setPreviewDevice] = useState<PreviewDeviceMode>('desktop');
-  const [activeViewMode, setActiveViewMode] = useState<'preview' | 'code' | 'backend'>('preview');
+  const [activeViewMode, setActiveViewMode] = useState<
+    'preview' | 'visual' | 'code' | 'library' | 'launch' | 'backend'
+  >('preview');
+  const [inspectedElement, setInspectedElement] = useState<InspectedElementData | null>(null);
   const [showBuildOptions, setShowBuildOptions] = useState(true);
   const [copiedGuideKey, setCopiedGuideKey] = useState<string | null>(null);
   const [showAdvancedCode, setShowAdvancedCode] = useState(false);
@@ -559,6 +571,44 @@ export function WebsiteBuilderPage({ onNavigate }: WebsiteBuilderPageProps) {
     const id = await db.builderProjects.add(record);
     setActiveProjectId(id);
     return id;
+  };
+
+  const handleDirectHtmlCommit = async (nextHtml: string, summary: string) => {
+    const now = Date.now();
+    const editingB = arenaTab === 'b' && Boolean(htmlB);
+    const rev: BuilderRevision = {
+      id: `ide-${now}`,
+      instruction: summary,
+      html: nextHtml,
+      createdAt: now,
+    };
+    const nextHistory = [...history, rev].slice(-20);
+    const nextMessages: BuilderChatMessage[] = [
+      ...messages,
+      {
+        id: `a-ide-${now}`,
+        role: 'assistant',
+        text: summary,
+        htmlSnapshot: nextHtml,
+        createdAt: now,
+      },
+    ];
+
+    if (editingB) {
+      setHtmlB(nextHtml);
+    } else {
+      setHtmlA(nextHtml);
+    }
+    setHistory(nextHistory);
+    setMessages(nextMessages);
+    setStatusMessage(summary);
+
+    await persistProject({
+      html: editingB ? htmlA : nextHtml,
+      variantBHtml: editingB ? nextHtml : htmlB || undefined,
+      history: nextHistory,
+      messages: nextMessages,
+    });
   };
 
   const handleStartNewChat = () => {
@@ -2325,6 +2375,21 @@ export function WebsiteBuilderPage({ onNavigate }: WebsiteBuilderPageProps) {
                 </button>
                 <button
                   type="button"
+                  onClick={() => {
+                    setInspectedElement(null);
+                    setActiveViewMode((v) => (v === 'visual' ? 'preview' : 'visual'));
+                  }}
+                  className={`min-h-[32px] px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1 cursor-pointer ${
+                    activeViewMode === 'visual'
+                      ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                      : 'text-slate-500'
+                  }`}
+                >
+                  <MousePointerClick className="w-3.5 h-3.5" />
+                  <span>Visual Edit</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() =>
                     setActiveViewMode((v) => (v === 'code' ? 'preview' : 'code'))
                   }
@@ -2335,7 +2400,35 @@ export function WebsiteBuilderPage({ onNavigate }: WebsiteBuilderPageProps) {
                   }`}
                 >
                   <Code2 className="w-3.5 h-3.5" />
-                  <span>HTML</span>
+                  <span>Code IDE</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setActiveViewMode((v) => (v === 'library' ? 'preview' : 'library'))
+                  }
+                  className={`min-h-[32px] px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1 cursor-pointer ${
+                    activeViewMode === 'library'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                      : 'text-slate-500'
+                  }`}
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>Blocks &amp; Vault</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setActiveViewMode((v) => (v === 'launch' ? 'preview' : 'launch'))
+                  }
+                  className={`min-h-[32px] px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 cursor-pointer ${
+                    activeViewMode === 'launch'
+                      ? 'bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-400 shadow-sm'
+                      : 'text-emerald-600 dark:text-emerald-400'
+                  }`}
+                >
+                  <Rocket className="w-3.5 h-3.5" />
+                  <span>Launch &amp; SEO</span>
                 </button>
                 {(backendGuide || backendPreset !== 'static') && (
                   <button
@@ -2448,8 +2541,8 @@ export function WebsiteBuilderPage({ onNavigate }: WebsiteBuilderPageProps) {
             </div>
           )}
 
-          {/* Live Preview Canvas / Code / Backend Guide */}
-          {!activeHtml ? (
+          {/* Live Preview Canvas / Visual Edit / Split Code IDE / Library / Launch & SEO / Backend Guide */}
+          {!activeHtml && activeViewMode !== 'library' ? (
             <div className="h-[460px] rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col items-center justify-center p-8 text-center">
               <Sparkles className="w-8 h-8 text-blue-600 dark:text-blue-400 mb-3" />
               <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
@@ -2460,10 +2553,57 @@ export function WebsiteBuilderPage({ onNavigate }: WebsiteBuilderPageProps) {
               </p>
             </div>
           ) : activeViewMode === 'code' ? (
-            <textarea
-              readOnly
-              value={activeHtml}
-              className="w-full h-[540px] p-4 rounded-2xl bg-slate-950 text-slate-100 font-mono text-xs border border-slate-800"
+            <StudioSplitCodeEditor
+              html={activeHtml}
+              projectName={projectName.trim() || 'Studio Website'}
+              device={previewDevice}
+              onDeviceChange={setPreviewDevice}
+              onCommitHtml={handleDirectHtmlCommit}
+            />
+          ) : activeViewMode === 'visual' ? (
+            <div className="space-y-4">
+              <StudioVisualInspectorPanel
+                html={activeHtml}
+                selected={inspectedElement}
+                onClearSelection={() => setInspectedElement(null)}
+                onCommitHtml={handleDirectHtmlCommit}
+                onSavedBlock={(blockName) =>
+                  setStatusMessage(`Saved "${blockName}" to Reusable Section Library.`)
+                }
+              />
+              <InteractivePreviewCanvas
+                html={activeHtml}
+                title={`${projectName.trim() || 'Live Studio Website'} · Click Element to Edit`}
+                device={previewDevice}
+                onDeviceChange={setPreviewDevice}
+                inspectMode
+                onSelectElement={setInspectedElement}
+                liveUrl={linkStatus === 'live' ? liveUrl : undefined}
+              />
+            </div>
+          ) : activeViewMode === 'library' ? (
+            <StudioLibraryAndVault
+              activeHtml={activeHtml}
+              onInsertBlock={async (nextHtml, blockName) => {
+                await handleDirectHtmlCommit(nextHtml, `Inserted reusable "${blockName}" block`);
+                setActiveViewMode('preview');
+              }}
+              onAddAssetToProject={(asset) => {
+                setNamedImages((prev) => [...prev, asset]);
+                setStatusMessage(`Attached "${asset.label}" to project images.`);
+              }}
+            />
+          ) : activeViewMode === 'launch' ? (
+            <StudioLaunchCenter
+              projectId={activeProjectId}
+              projectName={projectName.trim() || 'Studio Project'}
+              html={activeHtml}
+              customPages={customPages}
+              codeStack={codeStack}
+              backendGuide={backendGuide}
+              linkedLead={linkedLead}
+              onCommitHtml={handleDirectHtmlCommit}
+              onNavigate={onNavigate}
             />
           ) : activeViewMode === 'backend' ? (
             <section className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-6">

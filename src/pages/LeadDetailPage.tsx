@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
   ArrowLeft,
   BadgeDollarSign,
@@ -16,14 +17,26 @@ import {
   Palette,
   Pencil,
   Phone,
+  Receipt,
   RefreshCw,
   Send,
   ShieldCheck,
   Sparkles,
   Square,
   Trash2,
+  Zap,
 } from 'lucide-react';
 import { db, getUserSettings, useDexieQuery } from '../lib/db';
+import {
+  buildAiPromptDirectives,
+  DM_GOAL_OPTIONS,
+  DM_LENGTH_OPTIONS,
+  DM_TONE_OPTIONS,
+  type DmGoal,
+  type DmLength,
+  type DmTone,
+  generateInstantSmartDraft,
+} from '../lib/outreach-drafts';
 import { LeadInsightSummary } from '../components/LeadInsightSummary';
 import {
   InteractivePreviewCanvas,
@@ -109,9 +122,13 @@ export function LeadDetailPage({ leadId, onNavigate }: LeadDetailPageProps) {
   const [verifyingSocials, setVerifyingSocials] = useState(false);
   const [verifyNotice, setVerifyNotice] = useState<string | null>(null);
   const [refreshingSwot, setRefreshingSwot] = useState(false);
+  const [swotError, setSwotError] = useState<string | null>(null);
 
   // AI Outreach state
   const [outreachTab, setOutreachTab] = useState<OutreachType>('whatsapp');
+  const [dmTone, setDmTone] = useState<DmTone>('casual');
+  const [dmLength, setDmLength] = useState<DmLength>('short');
+  const [dmGoal, setDmGoal] = useState<DmGoal>('ask_permission');
   const [draftSubject, setDraftSubject] = useState('');
   const [draftContent, setDraftContent] = useState('');
   const [dmAdditionalInfo, setDmAdditionalInfo] = useState('');
@@ -168,6 +185,46 @@ export function LeadDetailPage({ leadId, onNavigate }: LeadDetailPageProps) {
       })
       .catch(() => {});
   }, [isAdmin, activeDemo?.slug, activeDemo?.id]);
+
+  // Run website audit automatically in background when navigated via "Audit & Open" (?autoAudit=1)
+  useEffect(() => {
+    if (!lead || !lead.website || lead.audit || auditing) return;
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('autoAudit') !== '1') return;
+
+    // Clean URL param so it doesn't re-trigger on refresh
+    const cleanUrl = window.location.pathname;
+    window.history.replaceState({}, '', cleanUrl);
+
+    let cancelled = false;
+    setAuditing(true);
+    setAuditError(null);
+    apiFetch('/api/audit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: lead.website, leadData: lead }),
+    })
+      .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
+      .then(async ({ ok, d }) => {
+        if (cancelled) return;
+        if (ok && d.audit) {
+          await db.leads.update(leadId, {
+            audit: d.audit,
+            websiteStatus: d.audit.websiteStatus,
+          });
+        }
+      })
+      .catch(() => {
+        // user can manually tap Run Audit if background check failed
+      })
+      .finally(() => {
+        if (!cancelled) setAuditing(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [lead?.id, lead?.website, Boolean(lead?.audit)]);
 
   if (loading) {
     return (
@@ -248,6 +305,7 @@ export function LeadDetailPage({ leadId, onNavigate }: LeadDetailPageProps) {
 
   const handleRefreshSwot = async () => {
     setRefreshingSwot(true);
+    setSwotError(null);
     try {
       const res = await apiFetch('/api/leads/swot', {
         method: 'POST',
@@ -255,9 +313,14 @@ export function LeadDetailPage({ leadId, onNavigate }: LeadDetailPageProps) {
         body: JSON.stringify({ leadData: lead }),
       });
       const data = await res.json();
-      if (res.ok && data.swot) {
-        await db.leads.update(leadId, { swot: data.swot });
+      if (!res.ok || !data.swot) {
+        throw new Error(data.error || 'Unable to generate AI SWOT analysis.');
       }
+      await db.leads.update(leadId, { swot: data.swot });
+    } catch (err) {
+      setSwotError(
+        err instanceof Error ? err.message : 'Unable to generate AI SWOT analysis.'
+      );
     } finally {
       setRefreshingSwot(false);
     }
@@ -300,11 +363,49 @@ export function LeadDetailPage({ leadId, onNavigate }: LeadDetailPageProps) {
     }
   };
 
+  const handleInstantOutreachDraft = async () => {
+    setAiError(null);
+    const settings = await getUserSettings();
+    const hookText =
+      lead.audit?.issues?.length
+        ? lead.audit.issues.slice(0, 2).join('; ')
+        : !lead.website
+          ? 'no dedicated website is listed on Google Maps yet'
+          : undefined;
+    const draft = generateInstantSmartDraft({
+      channel: outreachTab,
+      tone: dmTone,
+      length: dmLength,
+      goal: dmGoal,
+      isAdmin,
+      clientName: lead.name,
+      category: lead.category || lead.niche,
+      city: lead.city,
+      website: lead.website,
+      hook: hookText,
+      demoUrl: isAdmin && activeDemo?.status === 'active' ? activeDemo.url : undefined,
+      myName: settings.myName,
+      agencyName: settings.agencyName,
+      signature: settings.signature,
+      additionalInfo: dmAdditionalInfo,
+      templateExample: dmTemplateExample,
+    });
+    setDraftSubject(draft.subject);
+    setDraftContent(draft.content);
+  };
+
   const handleGenerateOutreach = async () => {
     setGeneratingAi(true);
     setAiError(null);
     try {
       const settings = await getUserSettings();
+      const directedInfo = buildAiPromptDirectives({
+        tone: dmTone,
+        length: dmLength,
+        goal: dmGoal,
+        isAdmin,
+        extra: dmAdditionalInfo,
+      });
       const res = await apiFetch('/api/ai/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -316,7 +417,7 @@ export function LeadDetailPage({ leadId, onNavigate }: LeadDetailPageProps) {
           myName: settings.myName,
           agencyName: settings.agencyName,
           demoUrl: isAdmin && activeDemo?.status === 'active' ? activeDemo.url : undefined,
-          additionalInfo: dmAdditionalInfo.trim() || undefined,
+          additionalInfo: directedInfo,
           templateExample: dmTemplateExample.trim() || undefined,
         }),
       });
@@ -763,6 +864,34 @@ export function LeadDetailPage({ leadId, onNavigate }: LeadDetailPageProps) {
             <BadgeDollarSign className="w-3.5 h-3.5" />
             <span>Build Quote</span>
           </button>
+          {isAdmin && (
+            <>
+              <button
+                type="button"
+                onClick={() => onNavigate(`/billing?lead=${leadId}`)}
+                className="min-h-[42px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <Receipt className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>Create Invoice</span>
+              </button>
+              {lead.website && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onNavigate(
+                      `/site-care?url=${encodeURIComponent(lead.website)}&name=${encodeURIComponent(
+                        lead.name
+                      )}&lead=${leadId}`
+                    )
+                  }
+                  className="min-h-[42px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <Activity className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>Monitor Site</span>
+                </button>
+              )}
+            </>
+          )}
           <button
             type="button"
             onClick={handleDeleteLead}
@@ -785,6 +914,7 @@ export function LeadDetailPage({ leadId, onNavigate }: LeadDetailPageProps) {
         lead={lead}
         onRefreshAiSwot={handleRefreshSwot}
         refreshingSwot={refreshingSwot}
+        swotError={swotError}
       />
 
       {/* Main 2-column Workspace */}
@@ -1354,10 +1484,15 @@ export function LeadDetailPage({ leadId, onNavigate }: LeadDetailPageProps) {
           {/* AI Outreach Generator */}
           <section className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                AI Outreach Writer
-              </h2>
-              <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                  Cold DM &amp; Outreach Writer
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  References audit findings {isAdmin && activeDemo?.status === 'active' ? 'and attaches your live demo link' : 'and lead contact insights'}.
+                </p>
+              </div>
+              <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl w-fit">
                 {(['whatsapp', 'email', 'call'] as OutreachType[]).map((tab) => (
                   <button
                     key={tab}
@@ -1375,28 +1510,94 @@ export function LeadDetailPage({ leadId, onNavigate }: LeadDetailPageProps) {
               </div>
             </div>
 
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                  Tone
+                </label>
+                <select
+                  value={dmTone}
+                  onChange={(e) => setDmTone(e.target.value as DmTone)}
+                  className="w-full min-h-[36px] px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+                >
+                  {DM_TONE_OPTIONS.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                  Length
+                </label>
+                <select
+                  value={dmLength}
+                  onChange={(e) => setDmLength(e.target.value as DmLength)}
+                  className="w-full min-h-[36px] px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+                >
+                  {DM_LENGTH_OPTIONS.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                  CTA Goal
+                </label>
+                <select
+                  value={dmGoal}
+                  onChange={(e) => setDmGoal(e.target.value as DmGoal)}
+                  className="w-full min-h-[36px] px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+                >
+                  {DM_GOAL_OPTIONS.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                References your audit findings {isAdmin && activeDemo?.status === 'active' ? 'and attaches your live demo link' : 'and lead contact insights'}.
-              </p>
               <button
                 type="button"
-                disabled={generatingAi}
-                onClick={handleGenerateOutreach}
-                className="min-h-[40px] px-4 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                onClick={() => onNavigate(`/cold-dm?leadId=${lead.id}`)}
+                className="min-h-[36px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer"
               >
-                {generatingAi ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>Drafting...</span>
-                  </>
-                ) : (
-                  <>
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>Generate with Gemini</span>
-                  </>
-                )}
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Open in Cold DM Studio</span>
               </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleInstantOutreachDraft}
+                  className="min-h-[38px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Zap className="w-3.5 h-3.5 text-amber-500" />
+                  <span>Instant Smart Draft</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={generatingAi}
+                  onClick={handleGenerateOutreach}
+                  className="min-h-[38px] px-4 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  {generatingAi ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Drafting...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Generate with Gemini</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
 
             {aiError && (

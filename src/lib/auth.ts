@@ -474,6 +474,7 @@ export async function resolveRequestSession(params: {
 export function isAdminOnlyApiRoute(method: string, path: string): boolean {
   const m = method.toUpperCase();
   if (path.startsWith('/api/builder/')) return true;
+  if (path.startsWith('/api/monitor/')) return true;
   if (path === '/api/demo/generate') return true;
   if (path === '/api/brand') return true;
   if (path.startsWith('/api/auth/team') || path.startsWith('/api/auth/marketers')) return true;

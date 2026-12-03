@@ -8,12 +8,14 @@ interface LeadInsightSummaryProps {
   lead: Lead;
   onRefreshAiSwot: () => void;
   refreshingSwot: boolean;
+  swotError?: string | null;
 }
 
 export function LeadInsightSummary({
   lead,
   onRefreshAiSwot,
   refreshingSwot,
+  swotError,
 }: LeadInsightSummaryProps) {
   const swot = lead.swot || buildDataDrivenSwot(lead);
   const waCheck =
@@ -116,7 +118,11 @@ export function LeadInsightSummary({
               </>
             )}
             <span aria-hidden="true">·</span>
-            <span>{swot.source === 'ai' ? 'AI enriched' : 'Live directory analysis'}</span>
+            <span>
+              {swot.source === 'ai'
+                ? 'Gemini AI enriched'
+                : 'Directory snapshot — tap Refresh SWOT for AI'}
+            </span>
           </div>
         </div>
 
@@ -134,6 +140,12 @@ export function LeadInsightSummary({
           <span>{refreshingSwot ? 'Analyzing...' : 'Refresh SWOT'}</span>
         </button>
       </div>
+
+      {swotError && (
+        <div className="px-5 sm:px-6 py-3 bg-rose-50 dark:bg-rose-950/40 border-b border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300">
+          {swotError}
+        </div>
+      )}
 
       {/* WhatsApp & Contact Verification Strip */}
       <div className="px-5 sm:px-6 py-3 bg-slate-50/70 dark:bg-slate-950/60 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">

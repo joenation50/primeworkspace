@@ -33,24 +33,112 @@ import { resolveCuratedNichePhotos } from './niche-photos';
 
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
 const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const FREE_TIER_MODELS = [PRIMARY_MODEL, FALLBACK_MODEL] as const;
 
-function readEnvGeminiKey(): string | undefined {
-  return typeof process !== 'undefined' ? process.env?.GEMINI_API_KEY : undefined;
+let runtimeExtraKeys: string[] = [];
+const keyModelCooldownUntil = new Map<string, number>();
+const clientByKeyCache = new Map<string, GoogleGenAI>();
+const clientToApiKey = new WeakMap<GoogleGenAI, string>();
+
+/**
+ * Allows Cloudflare Workers / serverless handlers to register primary + backup free-tier keys
+ * (GEMINI_API_KEY, GEMINI_API_KEYS, GEMINI_API_KEY_2..GEMINI_API_KEY_5) per request.
+ */
+export function configureRuntimeGeminiEnv(
+  envLike?: Record<string, unknown>
+): void {
+  if (!envLike) return;
+  const collected: string[] = [];
+  const pushVal = (v: unknown) => {
+    if (typeof v !== 'string') return;
+    for (const part of v.split(/[\s,;]+/)) {
+      const clean = part.trim();
+      if (clean && clean !== 'MY_GEMINI_API_KEY' && !collected.includes(clean)) {
+        collected.push(clean);
+      }
+    }
+  };
+  pushVal(envLike.GEMINI_API_KEY);
+  pushVal(envLike.GEMINI_API_KEYS);
+  for (let i = 2; i <= 5; i++) {
+    pushVal(envLike[`GEMINI_API_KEY_${i}`]);
+  }
+  if (collected.length > 0) {
+    runtimeExtraKeys = collected;
+  }
 }
 
-function getClient(explicitApiKey?: string): GoogleGenAI {
-  const apiKey = explicitApiKey || readEnvGeminiKey();
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured in environment secrets.');
+function getEnvApiKeyPool(explicitApiKey?: string): string[] {
+  const pool: string[] = [];
+  const pushVal = (v?: string) => {
+    if (!v) return;
+    for (const part of v.split(/[\s,;]+/)) {
+      const clean = part.trim();
+      if (clean && clean !== 'MY_GEMINI_API_KEY' && !pool.includes(clean)) {
+        pool.push(clean);
+      }
+    }
+  };
+  pushVal(explicitApiKey);
+  if (typeof process !== 'undefined' && process.env) {
+    pushVal(process.env.GEMINI_API_KEY);
+    pushVal(process.env.GEMINI_API_KEYS);
+    for (let i = 2; i <= 5; i++) {
+      pushVal(process.env[`GEMINI_API_KEY_${i}`]);
+    }
   }
-  return new GoogleGenAI({
+  for (const k of runtimeExtraKeys) {
+    if (!pool.includes(k)) pool.push(k);
+  }
+  return pool;
+}
+
+function readEnvGeminiKey(): string | undefined {
+  return getEnvApiKeyPool()[0];
+}
+
+function createClientForKey(apiKey: string): GoogleGenAI {
+  const cached = clientByKeyCache.get(apiKey);
+  if (cached) return cached;
+  const client = new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
       },
+      // Disable SDK's 5-attempt exponential-backoff loop (up to 60s/retry) so our own
+      // fast fallback across keys & free-tier models completes promptly.
+      retryOptions: {
+        attempts: 1,
+      },
     },
   });
+  clientByKeyCache.set(apiKey, client);
+  clientToApiKey.set(client, apiKey);
+  return client;
+}
+
+function isKeyModelOnCooldown(apiKey: string, model: string): boolean {
+  const until = keyModelCooldownUntil.get(`${apiKey}:${model}`) || 0;
+  return Date.now() < until;
+}
+
+function markKeyModelCooldown(apiKey: string, model: string, msg: string): void {
+  const duration = isHardQuotaExhausted(msg) ? 5 * 60_000 : 65_000;
+  keyModelCooldownUntil.set(`${apiKey}:${model}`, Date.now() + duration);
+}
+
+function getClient(explicitApiKey?: string): GoogleGenAI {
+  const pool = getEnvApiKeyPool(explicitApiKey);
+  if (pool.length === 0) {
+    throw new Error('GEMINI_API_KEY is not configured in environment secrets.');
+  }
+  // Pick first key whose primary model isn't on cooldown, otherwise first key
+  const healthyKey =
+    pool.find((k) => !isKeyModelOnCooldown(k, PRIMARY_MODEL)) ||
+    pool.find((k) => !isKeyModelOnCooldown(k, FALLBACK_MODEL)) ||
+    pool[0];
+  return createClientForKey(healthyKey);
 }
 
 function extractFriendlyGeminiError(err: unknown): Error {
@@ -73,7 +161,7 @@ function extractFriendlyGeminiError(err: unknown): Error {
     }
   }
 
-  if (code === 400 || code === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(raw)) {
+  if (code === 401 || code === 403 || /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(raw)) {
     return new Error(
       'Your GEMINI_API_KEY could not be authorized. Please check or update it in Settings > Secrets.'
     );
@@ -98,9 +186,12 @@ function buildModelConfig(
 ): NonNullable<GenerateContentParameters['config']> {
   if (model === 'gemini-4-hydrogen') {
     const hasTools = Array.isArray(baseConfig.tools) && baseConfig.tools.length > 0;
+    // ThinkingLevel.MINIMAL is only valid on gemini-3.1-flash-lite and returns 400 on gemini-4-hydrogen.
+    const safeLevel =
+      thinkingLevel === ThinkingLevel.MINIMAL ? ThinkingLevel.LOW : thinkingLevel;
     return {
       ...baseConfig,
-      ...(hasTools ? {} : { thinkingConfig: { thinkingLevel } }),
+      ...(hasTools ? {} : { thinkingConfig: { thinkingLevel: safeLevel } }),
     };
   }
   return baseConfig;
@@ -110,65 +201,138 @@ function isHardQuotaExhausted(msg: string): boolean {
   return /exceeded your current quota|plan and billing details|limit:\s*0/i.test(msg);
 }
 
+async function runGenerateWithAbort(
+  ai: GoogleGenAI,
+  params: GenerateContentParameters,
+  timeoutMs: number
+) {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const nextParams: GenerateContentParameters = {
+      ...params,
+      config: {
+        ...(params.config || {}),
+        abortSignal: controller.signal,
+      },
+    };
+    return await Promise.race([
+      ai.models.generateContent(nextParams),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error('Gemini request timed out. Please try again.'));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function generateWithRetryAndFallback(
   ai: GoogleGenAI,
   buildParams: (model: string) => GenerateContentParameters,
-  fastFirstTimeoutMs = 15000,
+  fastFirstTimeoutMs = 9500,
   preferredModel: string = PRIMARY_MODEL
 ) {
-  const runWithTimeout = async (model: string, timeoutMs: number) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        ai.models.generateContent(buildParams(model)),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error('Gemini request timed out. Please try again.')),
-            timeoutMs
-          );
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  };
-
   const secondaryModel =
     preferredModel === PRIMARY_MODEL ? FALLBACK_MODEL : PRIMARY_MODEL;
-  const attempts = [
-    { model: preferredModel, timeoutMs: fastFirstTimeoutMs },
-    { model: secondaryModel, timeoutMs: Math.max(fastFirstTimeoutMs, 18000) },
-    { model: PRIMARY_MODEL, timeoutMs: Math.max(fastFirstTimeoutMs, 24000) },
-  ];
+  const primaryKey = clientToApiKey.get(ai);
+  const pool = getEnvApiKeyPool(primaryKey);
 
+  // Build ranked queue across configured API keys + free-tier models:
+  // 1. Healthy key(s) on preferred free-tier model
+  // 2. Healthy key(s) on secondary free-tier model (e.g. gemini-3.1-flash-lite)
+  // Capped at 3 fast attempts so we fail over smoothly without hanging.
+  type AttemptSpec = { client: GoogleGenAI; apiKey?: string; model: string; timeoutMs: number };
+  const attempts: AttemptSpec[] = [];
+  const seenPairs = new Set<string>();
+
+  const pushAttempt = (apiKey: string | undefined, model: string, timeoutMs: number) => {
+    const kId = apiKey || 'default';
+    const pairKey = `${kId}:${model}`;
+    if (seenPairs.has(pairKey)) return;
+    seenPairs.add(pairKey);
+    attempts.push({
+      client: apiKey ? createClientForKey(apiKey) : ai,
+      apiKey,
+      model,
+      timeoutMs,
+    });
+  };
+
+  const modelsOrder = [preferredModel, secondaryModel].filter((m) =>
+    (FREE_TIER_MODELS as readonly string[]).includes(m) || m === preferredModel
+  );
+
+  for (const model of modelsOrder) {
+    const tMs = model === preferredModel ? fastFirstTimeoutMs : Math.max(fastFirstTimeoutMs, 11000);
+    for (const k of pool) {
+      if (!isKeyModelOnCooldown(k, model)) {
+        pushAttempt(k, model, tMs);
+      }
+    }
+  }
+  // Ensure at least primary/fallback attempts exist even if every key is cooling down
+  if (attempts.length === 0) {
+    pushAttempt(primaryKey, preferredModel, fastFirstTimeoutMs);
+    pushAttempt(primaryKey, secondaryModel, Math.max(fastFirstTimeoutMs, 11000));
+  } else if (attempts.length === 1 && pool.length === 1) {
+    pushAttempt(pool[0], secondaryModel, Math.max(fastFirstTimeoutMs, 11000));
+  }
+
+  const cappedAttempts = attempts.slice(0, 3);
   let lastErr: unknown = null;
-  for (let i = 0; i < attempts.length; i++) {
-    const { model, timeoutMs } = attempts[i];
+
+  for (let i = 0; i < cappedAttempts.length; i++) {
+    const { client, apiKey, model, timeoutMs } = cappedAttempts[i];
     try {
-      return await runWithTimeout(model, timeoutMs);
+      return await runGenerateWithAbort(client, buildParams(model), timeoutMs);
     } catch (err) {
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
-      const isAuthError = /401|403|API_KEY_INVALID|PERMISSION_DENIED/i.test(msg);
-      const isRateBurst =
-        (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) &&
-        !isHardQuotaExhausted(msg);
+      const isAuthError = /401|403|API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(msg);
+      const isQuotaHit =
+        msg.includes('429') ||
+        msg.includes('RESOURCE_EXHAUSTED') ||
+        /rate limit|quota/i.test(msg);
+
+      if ((isQuotaHit || isAuthError) && apiKey) {
+        markKeyModelCooldown(apiKey, model, msg);
+      }
+
       const isTransientOrModelIssue =
-        !isAuthError &&
-        (isRateBurst ||
-          /404|NOT_FOUND|is no longer available|503|UNAVAILABLE|high demand|overloaded|timed out/i.test(
+        (!isAuthError || pool.length > 1) &&
+        (isQuotaHit ||
+          /404|NOT_FOUND|is no longer available|INVALID_ARGUMENT|400|503|UNAVAILABLE|high demand|overloaded|timed out|abort/i.test(
             msg
           ));
 
-      if (isTransientOrModelIssue && i < attempts.length - 1) {
-        const delayMs = isRateBurst ? 1800 : 750 * (i + 1);
-        await new Promise((r) => setTimeout(r, delayMs));
+      if (isTransientOrModelIssue && i < cappedAttempts.length - 1) {
+        await new Promise((r) => setTimeout(r, isQuotaHit ? 150 : 100));
         continue;
       }
       throw extractFriendlyGeminiError(lastErr);
     }
   }
   throw extractFriendlyGeminiError(lastErr);
+}
+
+function safeParseJson<T>(raw?: string, label = 'AI JSON response'): T {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) {
+    throw new Error(`${label} was empty. Please try again.`);
+  }
+  const stripped = trimmed
+    .replace(/^```(?:json)?\s*\n?/i, '')
+    .replace(/\n?```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(stripped) as T;
+  } catch {
+    throw new Error(`${label} returned malformed JSON. Please try again.`);
+  }
 }
 
 function parseImagePart(imgUrl: string) {
@@ -293,29 +457,42 @@ Return JSON with keys: { "subject": string (for email, empty otherwise), "conten
     });
   }
 
-  const response = await generateWithRetryAndFallback(ai, (model) => ({
-    model,
-    contents,
-    config: buildModelConfig(model, {
-      systemInstruction:
-        "Senior freelance web dev's sales assistant for PrimeWeb Designs. Human, non-spammy, original, grounded in visual details and verified business context. No jargon.",
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          subject: { type: Type.STRING },
-          content: { type: Type.STRING },
+  const response = await generateWithRetryAndFallback(
+    ai,
+    (model) => ({
+      model,
+      contents,
+      config: buildModelConfig(
+        model,
+        {
+          systemInstruction:
+            "Senior freelance web dev's sales assistant for PrimeWeb Designs. Human, non-spammy, original, grounded in visual details and verified business context. No jargon.",
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              subject: { type: Type.STRING },
+              content: { type: Type.STRING },
+            },
+            required: ['content'],
+          },
         },
-        required: ['content'],
-      },
+        ThinkingLevel.LOW
+      ),
     }),
-  }));
+    9500
+  );
 
-  const raw = (response.text ?? '{}').trim();
-  const parsed = JSON.parse(raw) as { subject?: string; content?: string };
+  const parsed = safeParseJson<{ subject?: string; content?: string }>(
+    response.text,
+    'Outreach message generator'
+  );
+  if (!parsed.content?.trim()) {
+    throw new Error('Outreach message generator returned empty content. Please try again.');
+  }
   return {
     subject: parsed.subject || undefined,
-    content: parsed.content || '',
+    content: parsed.content.trim(),
   };
 }
 
@@ -344,7 +521,7 @@ async function fetchPublicWebsiteFacts(websiteUrl?: string): Promise<InternetRes
   const normalized = normalizeSafePublicHttpUrl(websiteUrl);
   if (!normalized) return { summary: '', highlights: [], sources: [] };
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3500);
+  const timer = setTimeout(() => controller.abort(), 2400);
   try {
     const res = await fetch(normalized, {
       signal: controller.signal,
@@ -401,7 +578,7 @@ export async function analyzeInspirationUrls(
   const results = await Promise.all(
     urls.map(async (targetUrl) => {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 4500);
+      const timer = setTimeout(() => controller.abort(), 2600);
       try {
         const res = await fetch(targetUrl, {
           signal: controller.signal,
@@ -484,7 +661,7 @@ async function fetchFreePublicResearch(params: {
   website?: string;
 }): Promise<InternetResearchResult> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4000);
+  const timer = setTimeout(() => controller.abort(), 2200);
 
   const [siteFacts, bizWiki, industryWiki, bizDdg, industryDdg] = await Promise.all([
     fetchPublicWebsiteFacts(params.website),
@@ -622,7 +799,6 @@ export async function researchBusinessOnline(params: {
     !params.skipGeminiGrounding && hasKey && Date.now() >= groundingQuotaCooldownUntil;
 
   if (canTryGeminiSearch) {
-    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const ai = getClient(params.apiKey);
       const queryPrompt = `Research real public information on the internet about BOTH this specific business AND the broader "${params.category}" business type:
@@ -638,20 +814,17 @@ Provide concise, factual notes (under 200 words) covering:
 3. Common questions customers ask before booking or buying from a ${params.category}.
 Never mention AI or search tools.`;
 
-      const response = await Promise.race([
-        ai.models.generateContent({
+      const response = await runGenerateWithAbort(
+        ai,
+        {
           model: PRIMARY_MODEL,
           contents: queryPrompt,
           config: buildModelConfig(PRIMARY_MODEL, {
             tools: [{ googleSearch: {} }],
           }),
-        }),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error('Research timed out')), 10000);
-        }),
-      ]).finally(() => {
-        if (timer) clearTimeout(timer);
-      });
+        },
+        4800
+      );
 
       const summary = (response.text ?? '').trim();
       const candidate = response.candidates?.[0];
@@ -680,7 +853,6 @@ Never mention AI or search tools.`;
         return { summary, highlights, sources, inspiration };
       }
     } catch (err) {
-      if (timer) clearTimeout(timer);
       const msg = err instanceof Error ? err.message : String(err);
       recordGroundingQuotaCooldown(msg);
     }
@@ -989,6 +1161,7 @@ export async function searchRealBusinessesViaGoogleMapsAndWebDetailed(params: {
   }
 
   const ai = getClient(params.apiKey);
+  const keyPool = getEnvApiKeyPool(params.apiKey);
   const locationLabel = params.countryCode
     ? `${params.city}, ${params.countryCode.toUpperCase()}`
     : params.city;
@@ -1010,12 +1183,20 @@ export async function searchRealBusinessesViaGoogleMapsAndWebDetailed(params: {
   const runGroundedCall = async (
     contents: string,
     useMapsTool: boolean,
+    preferredModel: string,
     timeoutMs: number
   ) => {
-    const modelsToTry = [PRIMARY_MODEL, FALLBACK_MODEL];
+    const fallbackModel =
+      preferredModel === PRIMARY_MODEL ? FALLBACK_MODEL : PRIMARY_MODEL;
+    // Try primary healthy (key, model) and at most 1 quick failover so search never lags
+    const candidates: Array<{ key: string; model: string }> = [];
+    for (const m of [preferredModel, fallbackModel]) {
+      const healthyKey = keyPool.find((k) => !isKeyModelOnCooldown(k, m));
+      if (healthyKey) candidates.push({ key: healthyKey, model: m });
+    }
     let lastErr = '';
-    for (const model of modelsToTry) {
-      if (Date.now() < groundingQuotaCooldownUntil) {
+    for (const { key, model } of candidates.slice(0, 2)) {
+      if (Date.now() < groundingQuotaCooldownUntil && keyPool.length === 1) {
         hitQuota = true;
         break;
       }
@@ -1030,24 +1211,27 @@ export async function searchRealBusinessesViaGoogleMapsAndWebDetailed(params: {
             },
           };
         }
-        const res = await Promise.race([
-          ai.models.generateContent({
+        const res = await runGenerateWithAbort(
+          createClientForKey(key),
+          {
             model,
             contents,
             config: buildModelConfig(model, cfg),
-          }),
-          new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('Grounding timeout')), timeoutMs)
-          ),
-        ]);
+          },
+          timeoutMs
+        );
         const chunks = res.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
         return { text: (res.text ?? '').trim(), chunks, err: '' };
       } catch (e) {
         lastErr = e instanceof Error ? e.message : String(e);
         if (isQuotaOrRateError(lastErr)) {
-          recordGroundingQuotaCooldown(lastErr);
+          markKeyModelCooldown(key, model, lastErr);
+          if (keyPool.length <= 1) {
+            recordGroundingQuotaCooldown(lastErr);
+            hitQuota = true;
+            break;
+          }
           hitQuota = true;
-          break;
         }
       }
     }
@@ -1060,9 +1244,10 @@ export async function searchRealBusinessesViaGoogleMapsAndWebDetailed(params: {
 
   const mapsPromise = (async () => {
     const res = await runGroundedCall(
-      `Find up to 35 real, verified, currently operating "${nicheLabel}" businesses physically located within ${radiusKm} km of ${locationLabel}${radiusKm >= 25 ? ' (including nearby towns across this radius)' : ''}. For every Google Maps place found, copy VERBATIM: exact business name, full street address & city/town, exact phone number as listed, official website URL (if any), star rating, review count, and opening hours. NEVER guess missing phone numbers or websites.`,
+      `Find up to 30 real, currently operating "${nicheLabel}" businesses physically located within ${radiusKm} km of ${locationLabel}${radiusKm >= 25 ? ' (including nearby towns across this radius)' : ''}. For every Google Maps place found, copy VERBATIM: exact business name, street address & city/town, phone number, website URL, rating, review count, and hours.`,
       true,
-      15500
+      PRIMARY_MODEL,
+      5000
     );
     const places = res.chunks
       .map((c) => ({
@@ -1073,11 +1258,13 @@ export async function searchRealBusinessesViaGoogleMapsAndWebDetailed(params: {
     return { text: res.text, places };
   })();
 
-  const webAndDirectoryPromise = (async () => {
+  // Combine Web directories + Social Media discovery into 1 parallel grounded Search call for less quota & faster results
+  const webAndSocialPromise = (async () => {
     const res = await runGroundedCall(
-      `Search Google Web Search and verified local business directories for real "${nicheLabel}" businesses physically operating in ${locationLabel}${radiusKm >= 25 ? ` (and surrounding towns within ${radiusKm} km)` : ''}. Report ONLY verified businesses actually shown in search results with their exact name, street address, city/town, public phone/WhatsApp number, public contact email, and official website URL. Never invent or infer unshown phone numbers, emails, or domains.`,
+      `Search Google Web Search, local directories, and social media (Facebook, Instagram, TikTok, LinkedIn, YouTube) for real "${nicheLabel}" businesses operating in ${locationLabel}${radiusKm >= 25 ? ` (and towns within ${radiusKm} km)` : ''}. Include active businesses with or without websites. Copy ONLY explicitly observed business names, addresses, city/town, phone/WhatsApp numbers, public emails, websites, and social URLs.`,
       false,
-      15500
+      FALLBACK_MODEL,
+      5000
     );
     const webSources = res.chunks
       .map((c) => ({
@@ -1088,34 +1275,16 @@ export async function searchRealBusinessesViaGoogleMapsAndWebDetailed(params: {
     return { text: res.text, webSources };
   })();
 
-  const socialDiscoveryPromise = (async () => {
-    const res = await runGroundedCall(
-      `Search social media profiles across Facebook (site:facebook.com), Instagram (site:instagram.com), TikTok (site:tiktok.com), and LinkedIn/YouTube for real "${nicheLabel}" businesses in ${locationLabel}. Find active local business pages (especially businesses with WhatsApp/phone listed in bio or no standalone website). Return ONLY exact observed business name, city, phone/WhatsApp from profile, and exact full profile URLs seen in search snippets. Never guess handles.`,
-      false,
-      15500
-    );
-    const socialSources = res.chunks
-      .map((c) => ({
-        title: c.web?.title || '',
-        uri: c.web?.uri || '',
-      }))
-      .filter((w) => w.uri);
-    return { text: res.text, socialSources };
-  })();
-
-  const [mapsRes, webRes, socialRes] = await Promise.all([
-    mapsPromise,
-    webAndDirectoryPromise,
-    socialDiscoveryPromise,
-  ]);
-  const quotaNote = hitQuota
-    ? 'Google Maps & Web grounding hit its temporary rate limit — showing live OpenStreetMap, Photon & website-crawled results.'
-    : undefined;
+  const [mapsRes, webRes] = await Promise.all([mapsPromise, webAndSocialPromise]);
+  const socialRes = { text: '', socialSources: [] as Array<{ title: string; uri: string }> };
+  const quotaNote =
+    hitQuota && !mapsRes.text && !webRes.text
+      ? 'Google Maps & Web grounding hit its temporary rate limit — showing live OpenStreetMap, Photon & website-crawled results.'
+      : undefined;
 
   if (
     !mapsRes.text &&
     !webRes.text &&
-    !socialRes.text &&
     mapsRes.places.length === 0
   ) {
     return { leads: [], quotaLimited: hitQuota, groundingNote: quotaNote };
@@ -1126,8 +1295,6 @@ export async function searchRealBusinessesViaGoogleMapsAndWebDetailed(params: {
     mapsRes.text,
     webRes.webSources.map((w) => `${w.title} ${w.uri}`).join('\n'),
     webRes.text,
-    socialRes.socialSources.map((s) => `${s.title} ${s.uri}`).join('\n'),
-    socialRes.text,
   ].join('\n');
   const evidenceLower = combinedEvidenceText.toLowerCase();
   const evidenceDigits = combinedEvidenceText.replace(/\D/g, '');
@@ -1178,64 +1345,63 @@ Google Maps Verified Places (${mapsRes.places.length}):
 ${mapsRes.places.map((p) => `- ${p.title}: ${p.uri}`).join('\n')}
 
 Google Maps Report:
-${mapsRes.text.slice(0, 5200)}
+${mapsRes.text.slice(0, 6000)}
 
-Web & Directory Sources:
+Web & Social Sources:
 ${webRes.webSources.map((w) => `- ${w.title}: ${w.uri}`).join('\n')}
 
-Web & Directory Report:
-${webRes.text.slice(0, 5200)}
-
-Social Media Sources (Facebook / Instagram / TikTok / LinkedIn / YouTube):
-${socialRes.socialSources.map((s) => `- ${s.title}: ${s.uri}`).join('\n')}
-
-Social Media Report:
-${socialRes.text.slice(0, 5200)}
+Web & Social Media Report:
+${webRes.text.slice(0, 7500)}
 `;
 
-    const extracted = await generateWithRetryAndFallback(ai, (model) => ({
-      model,
-      contents: extractPrompt,
-      config: buildModelConfig(model, {
-        systemInstruction:
-          'Strict factual data extractor. Zero fabrication. Every phone, email, website, and social URL MUST be copied verbatim from the provided evidence. Leave anything unconfirmed as empty string "".',
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            businesses: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  name: { type: Type.STRING },
-                  category: { type: Type.STRING },
-                  phone: { type: Type.STRING },
-                  email: { type: Type.STRING },
-                  website: { type: Type.STRING },
-                  address: { type: Type.STRING },
-                  city: { type: Type.STRING },
-                  openingHours: { type: Type.STRING },
-                  rating: { type: Type.NUMBER },
-                  reviewCount: { type: Type.NUMBER },
-                  googleMapsUrl: { type: Type.STRING },
-                  facebook: { type: Type.STRING },
-                  instagram: { type: Type.STRING },
-                  tiktok: { type: Type.STRING },
-                  linkedin: { type: Type.STRING },
-                  youtube: { type: Type.STRING },
-                  whatsapp: { type: Type.STRING },
+    const extracted = await generateWithRetryAndFallback(
+      ai,
+      (model) => ({
+        model,
+        contents: extractPrompt,
+        config: buildModelConfig(model, {
+          systemInstruction:
+            'Strict factual data extractor. Zero fabrication. Every phone, email, website, and social URL MUST be copied verbatim from the provided evidence. Leave anything unconfirmed as empty string "".',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              businesses: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    name: { type: Type.STRING },
+                    category: { type: Type.STRING },
+                    phone: { type: Type.STRING },
+                    email: { type: Type.STRING },
+                    website: { type: Type.STRING },
+                    address: { type: Type.STRING },
+                    city: { type: Type.STRING },
+                    openingHours: { type: Type.STRING },
+                    rating: { type: Type.NUMBER },
+                    reviewCount: { type: Type.NUMBER },
+                    googleMapsUrl: { type: Type.STRING },
+                    facebook: { type: Type.STRING },
+                    instagram: { type: Type.STRING },
+                    tiktok: { type: Type.STRING },
+                    linkedin: { type: Type.STRING },
+                    youtube: { type: Type.STRING },
+                    whatsapp: { type: Type.STRING },
+                  },
+                  required: ['name'],
                 },
-                required: ['name'],
               },
             },
+            required: ['businesses'],
           },
-          required: ['businesses'],
-        },
+        }),
       }),
-    }));
+      6000,
+      FALLBACK_MODEL
+    );
 
-    const parsed = JSON.parse((extracted.text ?? '{}').trim()) as {
+    const parsed = safeParseJson<{
       businesses?: Array<{
         name: string;
         category?: string;
@@ -1255,7 +1421,7 @@ ${socialRes.text.slice(0, 5200)}
         youtube?: string;
         whatsapp?: string;
       }>;
-    };
+    }>(extracted.text, 'Grounded business search extraction');
 
     const allSourceUrls = [
       ...webRes.webSources,
@@ -1462,7 +1628,7 @@ async function fetchOsmLookupTags(osmId?: string): Promise<Record<string, string
   if (!m) return {};
   const prefix = m[1].toLowerCase() === 'node' ? 'N' : m[1].toLowerCase() === 'way' ? 'W' : 'R';
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3500);
+  const timer = setTimeout(() => controller.abort(), 2200);
   try {
     const res = await fetch(
       `https://nominatim.openstreetmap.org/lookup?osm_ids=${prefix}${m[2]}&format=jsonv2&extratags=1`,
@@ -1638,10 +1804,11 @@ export async function verifyLeadOnlineAndSocials(params: {
   let websiteReachable = false;
 
   const fetchHtmlWithMeta = async (
-    target: string
+    target: string,
+    timeoutMs = 3200
   ): Promise<{ html: string; finalUrl: string; ok: boolean }> => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch(target, {
         signal: controller.signal,
@@ -1664,50 +1831,152 @@ export async function verifyLeadOnlineAndSocials(params: {
     }
   };
 
-  // Step 1: Check live OSM Nominatim extratags in parallel with website HTML + subpage crawl
-  const osmTagsPromise = fetchOsmLookupTags(params.lead.osmId);
+  const scrapeSite = async (urlToScan: string) => {
+    const primaryRes = await fetchHtmlWithMeta(urlToScan, 3200);
+    if (!primaryRes.ok) return;
+    websiteReachable = true;
+    const primary = scanHtmlForContacts(primaryRes.html, primaryRes.finalUrl);
+    scrapedFb = scrapedFb || primary.fb;
+    scrapedIg = scrapedIg || primary.ig;
+    scrapedTt = scrapedTt || primary.tt;
+    scrapedLi = scrapedLi || primary.li;
+    scrapedYt = scrapedYt || primary.yt;
+    scrapedWa = scrapedWa || primary.wa;
+    scrapedPhone = scrapedPhone || primary.phone;
+    scrapedEmail = scrapedEmail || primary.email;
 
-  if (existingWebsite) {
-    const primaryRes = await fetchHtmlWithMeta(existingWebsite);
-    if (primaryRes.ok) {
-      websiteReachable = true;
-      const primary = scanHtmlForContacts(primaryRes.html, primaryRes.finalUrl);
-      scrapedFb = primary.fb;
-      scrapedIg = primary.ig;
-      scrapedTt = primary.tt;
-      scrapedLi = primary.li;
-      scrapedYt = primary.yt;
-      scrapedWa = primary.wa;
-      scrapedPhone = primary.phone;
-      scrapedEmail = primary.email;
-
-      if (
-        (!scrapedFb || !scrapedIg || !scrapedTt || !scrapedWa || !scrapedPhone || !scrapedEmail) &&
-        primary.contactPaths.length > 0
-      ) {
-        const subPages = await Promise.all(
-          primary.contactPaths.slice(0, 2).map((u) => fetchHtmlWithMeta(u))
-        );
-        for (const subRes of subPages) {
-          if (!subRes.ok || !subRes.html) continue;
-          const sub = scanHtmlForContacts(subRes.html, subRes.finalUrl);
-          scrapedFb = scrapedFb || sub.fb;
-          scrapedIg = scrapedIg || sub.ig;
-          scrapedTt = scrapedTt || sub.tt;
-          scrapedLi = scrapedLi || sub.li;
-          scrapedYt = scrapedYt || sub.yt;
-          scrapedWa = scrapedWa || sub.wa;
-          scrapedPhone = scrapedPhone || sub.phone;
-          scrapedEmail = scrapedEmail || sub.email;
-        }
+    if (
+      (!scrapedFb || !scrapedIg || !scrapedTt || !scrapedWa || !scrapedPhone || !scrapedEmail) &&
+      primary.contactPaths.length > 0
+    ) {
+      const subPages = await Promise.all(
+        primary.contactPaths.slice(0, 2).map((u) => fetchHtmlWithMeta(u, 2200))
+      );
+      for (const subRes of subPages) {
+        if (!subRes.ok || !subRes.html) continue;
+        const sub = scanHtmlForContacts(subRes.html, subRes.finalUrl);
+        scrapedFb = scrapedFb || sub.fb;
+        scrapedIg = scrapedIg || sub.ig;
+        scrapedTt = scrapedTt || sub.tt;
+        scrapedLi = scrapedLi || sub.li;
+        scrapedYt = scrapedYt || sub.yt;
+        scrapedWa = scrapedWa || sub.wa;
+        scrapedPhone = scrapedPhone || sub.phone;
+        scrapedEmail = scrapedEmail || sub.email;
       }
     }
+  };
+
+  const hasKey = Boolean(params.apiKey || readEnvGeminiKey());
+  const canGroundNow = hasKey && Boolean(name) && Date.now() >= groundingQuotaCooldownUntil;
+  const sources: Array<{ title: string; url: string }> = [];
+  let verificationNotes = '';
+  let quotaNotice: string | undefined;
+
+  if (!hasKey) {
+    quotaNotice =
+      'GEMINI_API_KEY is not configured — verified via direct website HTML, OpenStreetMap tags & WhatsApp carrier lookup.';
+  } else if (Date.now() < groundingQuotaCooldownUntil) {
+    quotaNotice =
+      'Live Google Search & Maps grounding reached its temporary rate limit — verified via direct website HTML, OpenStreetMap tags & WhatsApp carrier lookup.';
   }
 
-  const osmExtra = await osmTagsPromise;
+  let hitQuota = false;
+  let groundingErr = '';
+
+  const ai = hasKey ? getClient(params.apiKey) : null;
+  const hasCoords =
+    typeof params.lead.lat === 'number' &&
+    typeof params.lead.lon === 'number' &&
+    (params.lead.lat !== 0 || params.lead.lon !== 0);
+
+  // Run OSM extratags + direct homepage crawl + Google Maps grounding + combined Web/Social Search grounding IN PARALLEL!
+  const [osmExtra, , mapsCheck, webSocialCheck] = await Promise.all([
+    fetchOsmLookupTags(params.lead.osmId),
+    existingWebsite ? scrapeSite(existingWebsite) : Promise.resolve(),
+    canGroundNow && ai
+      ? (async () => {
+          for (const model of [PRIMARY_MODEL, FALLBACK_MODEL]) {
+            if (Date.now() < groundingQuotaCooldownUntil) break;
+            try {
+              const config: GenerateContentParameters['config'] = {
+                tools: [{ googleMaps: {} }],
+              };
+              if (hasCoords) {
+                config.toolConfig = {
+                  retrievalConfig: {
+                    latLng: { latitude: params.lead.lat!, longitude: params.lead.lon! },
+                  },
+                };
+              }
+              const res = await runGenerateWithAbort(
+                ai,
+                {
+                  model,
+                  contents: `Verify Google Maps details for "${name}"${city ? ` in ${city}` : ''}. Report exact verbatim address, phone number, website, and Google Maps place info. Leave unfound items blank.`,
+                  config: buildModelConfig(model, config),
+                },
+                5500
+              );
+              const chunks = res.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+              return {
+                text: (res.text ?? '').trim(),
+                mapsUri: chunks.find((c) => c.maps?.uri)?.maps?.uri || '',
+                mapsTitle: chunks.find((c) => c.maps?.title)?.maps?.title || '',
+              };
+            } catch (e) {
+              const msg = e instanceof Error ? e.message : String(e);
+              if (isQuotaOrRateError(msg)) {
+                recordGroundingQuotaCooldown(msg);
+                hitQuota = true;
+                break;
+              }
+              groundingErr = groundingErr || extractFriendlyGeminiError(e).message;
+            }
+          }
+          return { text: '', mapsUri: '', mapsTitle: '' };
+        })()
+      : Promise.resolve({ text: '', mapsUri: '', mapsTitle: '' }),
+    canGroundNow && ai
+      ? (async () => {
+          for (const model of [FALLBACK_MODEL, PRIMARY_MODEL]) {
+            if (Date.now() < groundingQuotaCooldownUntil) break;
+            try {
+              const res = await runGenerateWithAbort(
+                ai,
+                {
+                  model,
+                  contents: `Search Google Web Search AND social media (Facebook, Instagram, TikTok, LinkedIn, YouTube) for the business "${name}"${city ? ` in ${city}` : ''}. Find their verified official website URL, public phone/WhatsApp number, public email address, street address, and exact matching social media profile URLs. Copy ONLY URLs and numbers actually observed.`,
+                  config: buildModelConfig(model, {
+                    tools: [{ googleSearch: {} }],
+                  }),
+                },
+                5500
+              );
+              const chunks = res.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+              const webLinks = chunks
+                .map((c) => ({ title: c.web?.title || '', uri: c.web?.uri || '' }))
+                .filter((x) => x.uri);
+              return { text: (res.text ?? '').trim(), webLinks };
+            } catch (e) {
+              const msg = e instanceof Error ? e.message : String(e);
+              if (isQuotaOrRateError(msg)) {
+                recordGroundingQuotaCooldown(msg);
+                hitQuota = true;
+                break;
+              }
+              groundingErr = groundingErr || extractFriendlyGeminiError(e).message;
+            }
+          }
+          return { text: '', webLinks: [] as Array<{ title: string; uri: string }> };
+        })()
+      : Promise.resolve({ text: '', webLinks: [] as Array<{ title: string; uri: string }> }),
+  ]);
+
   const osmWebsite = normalizeHttpUrl(osmExtra['contact:website'] || osmExtra.website || '') || '';
   if (!existingWebsite && osmWebsite) {
     existingWebsite = osmWebsite;
+    await scrapeSite(existingWebsite);
   }
   const osmPhone = osmExtra['contact:phone'] || osmExtra.phone || osmExtra['contact:mobile'] || '';
   const osmEmail = osmExtra['contact:email'] || osmExtra.email || '';
@@ -1719,7 +1988,6 @@ export async function verifyLeadOnlineAndSocials(params: {
   if (!scrapedYt) scrapedYt = sanitizeRealSocialUrl(osmExtra['contact:youtube'] || osmExtra.youtube, 'youtube.com');
   if (!scrapedWa && osmWa) scrapedWa = osmWa;
 
-  const hasKey = Boolean(params.apiKey || readEnvGeminiKey());
   let verifiedWebsite = existingWebsite;
   const existingCleanPhone =
     params.lead.phone && isCleanRealPhone(params.lead.phone) ? params.lead.phone : '';
@@ -1742,247 +2010,120 @@ export async function verifyLeadOnlineAndSocials(params: {
   let tt = scrapedTt || sanitizeRealSocialUrl(params.lead.socials?.tiktok, 'tiktok.com');
   let li = scrapedLi || sanitizeRealSocialUrl(params.lead.socials?.linkedin, 'linkedin.com');
   let yt = scrapedYt || sanitizeRealSocialUrl(params.lead.socials?.youtube, 'youtube.com');
-  const sources: Array<{ title: string; url: string }> = [];
-  let verificationNotes = '';
-  let quotaNotice: string | undefined;
 
-  if (hasKey && name) {
-    if (Date.now() < groundingQuotaCooldownUntil) {
+  if (canGroundNow && ai) {
+    if (hitQuota) {
       quotaNotice =
         'Live Google Search & Maps grounding reached its temporary rate limit — verified via direct website HTML, OpenStreetMap tags & WhatsApp carrier lookup.';
-    } else {
-      const ai = getClient(params.apiKey);
-      const hasCoords =
-        typeof params.lead.lat === 'number' &&
-        typeof params.lead.lon === 'number' &&
-        (params.lead.lat !== 0 || params.lead.lon !== 0);
+    } else if (!mapsCheck.text && !webSocialCheck.text && groundingErr) {
+      quotaNotice = `Google grounding note: ${groundingErr}`;
+    }
 
-      let hitQuota = false;
-
-      const [mapsCheck, webCheck, socialCheck] = await Promise.all([
-        (async () => {
-          for (const model of [PRIMARY_MODEL, FALLBACK_MODEL]) {
-            if (Date.now() < groundingQuotaCooldownUntil) break;
-            try {
-              const config: GenerateContentParameters['config'] = {
-                tools: [{ googleMaps: {} }],
-              };
-              if (hasCoords) {
-                config.toolConfig = {
-                  retrievalConfig: {
-                    latLng: { latitude: params.lead.lat!, longitude: params.lead.lon! },
-                  },
-                };
-              }
-              const res = await Promise.race([
-                ai.models.generateContent({
-                  model,
-                  contents: `Verify Google Maps details for "${name}"${city ? ` in ${city}` : ''}. Report exact verbatim address, phone number, website, and Google Maps place info. Leave unfound items blank.`,
-                  config: buildModelConfig(model, config),
-                }),
-                new Promise<never>((_, reject) =>
-                  setTimeout(() => reject(new Error('Maps verify timeout')), 14000)
-                ),
-              ]);
-              const chunks = res.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
-              return {
-                text: (res.text ?? '').trim(),
-                mapsUri: chunks.find((c) => c.maps?.uri)?.maps?.uri || '',
-                mapsTitle: chunks.find((c) => c.maps?.title)?.maps?.title || '',
-              };
-            } catch (e) {
-              const msg = e instanceof Error ? e.message : String(e);
-              if (isQuotaOrRateError(msg)) {
-                recordGroundingQuotaCooldown(msg);
-                hitQuota = true;
-                break;
-              }
-            }
-          }
-          return { text: '', mapsUri: '', mapsTitle: '' };
-        })(),
-        (async () => {
-          for (const model of [PRIMARY_MODEL, FALLBACK_MODEL]) {
-            if (Date.now() < groundingQuotaCooldownUntil) break;
-            try {
-              const res = await Promise.race([
-                ai.models.generateContent({
-                  model,
-                  contents: `Search Google Web Search for "${name}"${city ? ` in ${city}` : ''}. Find their verified official website URL, public phone/WhatsApp number, public email address, and street address. Only list URLs and numbers actually observed.`,
-                  config: buildModelConfig(model, {
-                    tools: [{ googleSearch: {} }],
-                  }),
-                }),
-                new Promise<never>((_, reject) =>
-                  setTimeout(() => reject(new Error('Web verify timeout')), 14000)
-                ),
-              ]);
-              const chunks = res.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
-              const webLinks = chunks
-                .map((c) => ({ title: c.web?.title || '', uri: c.web?.uri || '' }))
-                .filter((x) => x.uri);
-              return { text: (res.text ?? '').trim(), webLinks };
-            } catch (e) {
-              const msg = e instanceof Error ? e.message : String(e);
-              if (isQuotaOrRateError(msg)) {
-                recordGroundingQuotaCooldown(msg);
-                hitQuota = true;
-                break;
-              }
-            }
-          }
-          return { text: '', webLinks: [] as Array<{ title: string; uri: string }> };
-        })(),
-        (async () => {
-          for (const model of [PRIMARY_MODEL, FALLBACK_MODEL]) {
-            if (Date.now() < groundingQuotaCooldownUntil) break;
-            try {
-              const res = await Promise.race([
-                ai.models.generateContent({
-                  model,
-                  contents: `Search social media across Facebook, Instagram, TikTok, LinkedIn, and YouTube for the business "${name}"${city ? ` in ${city}` : ''} (query: "${name}" "${city}" site:facebook.com OR site:instagram.com OR site:tiktok.com OR site:linkedin.com). Return ONLY exact verified profile URLs actually matching this business. Never guess handles.`,
-                  config: buildModelConfig(model, {
-                    tools: [{ googleSearch: {} }],
-                  }),
-                }),
-                new Promise<never>((_, reject) =>
-                  setTimeout(() => reject(new Error('Social verify timeout')), 14000)
-                ),
-              ]);
-              const chunks = res.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
-              const socialLinks = chunks
-                .map((c) => ({ title: c.web?.title || '', uri: c.web?.uri || '' }))
-                .filter((x) => x.uri);
-              return { text: (res.text ?? '').trim(), socialLinks };
-            } catch (e) {
-              const msg = e instanceof Error ? e.message : String(e);
-              if (isQuotaOrRateError(msg)) {
-                recordGroundingQuotaCooldown(msg);
-                hitQuota = true;
-                break;
-              }
-            }
-          }
-          return { text: '', socialLinks: [] as Array<{ title: string; uri: string }> };
-        })(),
-      ]);
-
-      if (hitQuota) {
-        quotaNotice =
-          'Live Google Search & Maps grounding reached its temporary rate limit — verified via direct website HTML, OpenStreetMap tags & WhatsApp carrier lookup.';
+    if (mapsCheck.mapsUri) {
+      verifiedMaps = mapsCheck.mapsUri;
+      sources.push({
+        title: mapsCheck.mapsTitle || 'Google Maps Place',
+        url: mapsCheck.mapsUri,
+      });
+    }
+    for (const w of webSocialCheck.webLinks) {
+      if (!sources.some((s) => s.url === w.uri)) {
+        sources.push({ title: w.title || 'Web Source', url: w.uri });
       }
+      if (!fb && /facebook\.com\//i.test(w.uri)) fb = sanitizeRealSocialUrl(w.uri, 'facebook.com');
+      if (!ig && /instagram\.com\//i.test(w.uri)) ig = sanitizeRealSocialUrl(w.uri, 'instagram.com');
+      if (!tt && /tiktok\.com\//i.test(w.uri)) tt = sanitizeRealSocialUrl(w.uri, 'tiktok.com');
+      if (!li && /linkedin\.com\//i.test(w.uri)) li = sanitizeRealSocialUrl(w.uri, 'linkedin.com');
+      if (!yt && /(?:youtube\.com|youtu\.be)\//i.test(w.uri)) yt = sanitizeRealSocialUrl(w.uri, 'youtube.com');
+    }
 
-      if (mapsCheck.mapsUri) {
-        verifiedMaps = mapsCheck.mapsUri;
-        sources.push({
-          title: mapsCheck.mapsTitle || 'Google Maps Place',
-          url: mapsCheck.mapsUri,
-        });
-      }
-      for (const w of [...webCheck.webLinks, ...socialCheck.socialLinks]) {
-        if (!sources.some((s) => s.url === w.uri)) {
-          sources.push({ title: w.title || 'Web Source', url: w.uri });
-        }
-        if (!fb && /facebook\.com\//i.test(w.uri)) fb = sanitizeRealSocialUrl(w.uri, 'facebook.com');
-        if (!ig && /instagram\.com\//i.test(w.uri)) ig = sanitizeRealSocialUrl(w.uri, 'instagram.com');
-        if (!tt && /tiktok\.com\//i.test(w.uri)) tt = sanitizeRealSocialUrl(w.uri, 'tiktok.com');
-        if (!li && /linkedin\.com\//i.test(w.uri)) li = sanitizeRealSocialUrl(w.uri, 'linkedin.com');
-        if (!yt && /(?:youtube\.com|youtu\.be)\//i.test(w.uri)) yt = sanitizeRealSocialUrl(w.uri, 'youtube.com');
-      }
+    const combinedEvidence = [
+      mapsCheck.text,
+      webSocialCheck.text,
+      sources.map((s) => `${s.title}: ${s.url}`).join('\n'),
+    ].join('\n');
+    const evidenceLower = combinedEvidence.toLowerCase();
+    const evidenceDigits = combinedEvidence.replace(/\D/g, '');
 
-      const combinedEvidence = [
-        mapsCheck.text,
-        webCheck.text,
-        socialCheck.text,
-        sources.map((s) => `${s.title}: ${s.url}`).join('\n'),
-      ].join('\n');
-      const evidenceLower = combinedEvidence.toLowerCase();
-      const evidenceDigits = combinedEvidence.replace(/\D/g, '');
-
-      if (mapsCheck.text || webCheck.text || socialCheck.text) {
-        try {
-          const parsedRes = await generateWithRetryAndFallback(ai, (model) => ({
-            model,
-            contents: `Extract ONLY verified factual contact & social details for "${name}" (${city}) from the evidence below. NEVER guess or fabricate any URL, email, or phone — leave empty "" if not explicitly observed.\n\nGoogle Maps Evidence:\n${mapsCheck.text.slice(0, 2800)}\n\nWeb Evidence:\n${webCheck.text.slice(0, 2800)}\n\nSocial Media Evidence:\n${socialCheck.text.slice(0, 2800)}\n\nGrounding Links:\n${sources.map((s) => `${s.title}: ${s.url}`).join('\n')}`,
-            config: buildModelConfig(model, {
-              systemInstruction:
-                'Strict contact verifier. Extract only explicitly observed URLs, phones, emails, and addresses. Leave unknowns empty string "".',
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  website: { type: Type.STRING },
-                  phone: { type: Type.STRING },
-                  email: { type: Type.STRING },
-                  address: { type: Type.STRING },
-                  facebook: { type: Type.STRING },
-                  instagram: { type: Type.STRING },
-                  tiktok: { type: Type.STRING },
-                  linkedin: { type: Type.STRING },
-                  youtube: { type: Type.STRING },
-                  summary: { type: Type.STRING },
-                },
+    if (mapsCheck.text || webSocialCheck.text) {
+      const parsedRes = await generateWithRetryAndFallback(
+        ai,
+        (model) => ({
+          model,
+          contents: `Extract ONLY verified factual contact & social details for "${name}" (${city}) from the evidence below. NEVER guess or fabricate any URL, email, or phone — leave empty "" if not explicitly observed.\n\nGoogle Maps Evidence:\n${mapsCheck.text.slice(0, 2800)}\n\nWeb & Social Media Evidence:\n${webSocialCheck.text.slice(0, 3600)}\n\nGrounding Links:\n${sources.map((s) => `${s.title}: ${s.url}`).join('\n')}`,
+          config: buildModelConfig(model, {
+            systemInstruction:
+              'Strict contact verifier. Extract only explicitly observed URLs, phones, emails, and addresses. Leave unknowns empty string "".',
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                website: { type: Type.STRING },
+                phone: { type: Type.STRING },
+                email: { type: Type.STRING },
+                address: { type: Type.STRING },
+                facebook: { type: Type.STRING },
+                instagram: { type: Type.STRING },
+                tiktok: { type: Type.STRING },
+                linkedin: { type: Type.STRING },
+                youtube: { type: Type.STRING },
+                summary: { type: Type.STRING },
               },
-            }),
-          }));
-          const v = JSON.parse((parsedRes.text ?? '{}').trim()) as Record<string, string>;
-          if (!verifiedWebsite && v.website && !isSocialOrAggregatorUrl(v.website)) {
-            const candidateSite = normalizeHttpUrl(v.website) || '';
-            if (candidateSite && urlOrHandleAppearsInEvidence(candidateSite, evidenceLower)) {
-              const liveSite = await fetchHtmlWithMeta(candidateSite);
-              if (liveSite.ok) {
-                websiteReachable = true;
-                verifiedWebsite = candidateSite;
-                const liveScan = scanHtmlForContacts(liveSite.html, liveSite.finalUrl);
-                if (!verifiedPhone && liveScan.phone) verifiedPhone = liveScan.phone;
-                if (!verifiedEmail && liveScan.email) verifiedEmail = liveScan.email;
-                fb = fb || liveScan.fb;
-                ig = ig || liveScan.ig;
-                tt = tt || liveScan.tt;
-                li = li || liveScan.li;
-                yt = yt || liveScan.yt;
-                if (!scrapedWa && liveScan.wa) scrapedWa = liveScan.wa;
-              }
-            }
-          }
-          if (
-            !verifiedPhone &&
-            v.phone &&
-            isCleanRealPhone(v.phone) &&
-            phoneAppearsInEvidence(v.phone, evidenceDigits)
-          ) {
-            verifiedPhone = v.phone;
-          }
-          const cleanVEmail = sanitizeEmail(v.email);
-          if (!verifiedEmail && cleanVEmail && evidenceLower.includes(cleanVEmail.toLowerCase())) {
-            verifiedEmail = cleanVEmail;
-          }
-          if (!verifiedAddress && v.address) verifiedAddress = v.address;
-
-          const vFb = sanitizeRealSocialUrl(v.facebook, 'facebook.com');
-          if (!fb && vFb && urlOrHandleAppearsInEvidence(vFb, evidenceLower)) fb = vFb;
-          const vIg = sanitizeRealSocialUrl(v.instagram, 'instagram.com');
-          if (!ig && vIg && urlOrHandleAppearsInEvidence(vIg, evidenceLower)) ig = vIg;
-          const vTt = sanitizeRealSocialUrl(v.tiktok, 'tiktok.com');
-          if (!tt && vTt && urlOrHandleAppearsInEvidence(vTt, evidenceLower)) tt = vTt;
-          const vLi = sanitizeRealSocialUrl(v.linkedin, 'linkedin.com');
-          if (!li && vLi && urlOrHandleAppearsInEvidence(vLi, evidenceLower)) li = vLi;
-          const vYt = sanitizeRealSocialUrl(v.youtube, 'youtube.com');
-          if (!yt && vYt && urlOrHandleAppearsInEvidence(vYt, evidenceLower)) yt = vYt;
-
-          verificationNotes = (v.summary || '').trim();
-        } catch {
-          const combined = `${mapsCheck.text}\n${webCheck.text}\n${socialCheck.text}`;
-          const urlMatches = Array.from(combined.matchAll(/https?:\/\/[^\s)>"']+/gi)).map((m) => m[0]);
-          for (const u of urlMatches) {
-            if (!fb && /facebook\.com\//i.test(u)) fb = sanitizeRealSocialUrl(u, 'facebook.com');
-            else if (!ig && /instagram\.com\//i.test(u)) ig = sanitizeRealSocialUrl(u, 'instagram.com');
-            else if (!tt && /tiktok\.com\//i.test(u)) tt = sanitizeRealSocialUrl(u, 'tiktok.com');
-            else if (!li && /linkedin\.com\//i.test(u)) li = sanitizeRealSocialUrl(u, 'linkedin.com');
-            else if (!yt && /(?:youtube\.com|youtu\.be)\//i.test(u)) yt = sanitizeRealSocialUrl(u, 'youtube.com');
+            },
+          }),
+        }),
+        6000,
+        FALLBACK_MODEL
+      );
+      const v = safeParseJson<Record<string, string>>(
+        parsedRes.text,
+        'Lead contact extraction'
+      );
+      if (!verifiedWebsite && v.website && !isSocialOrAggregatorUrl(v.website)) {
+        const candidateSite = normalizeHttpUrl(v.website) || '';
+        if (candidateSite && urlOrHandleAppearsInEvidence(candidateSite, evidenceLower)) {
+          const liveSite = await fetchHtmlWithMeta(candidateSite, 2500);
+          if (liveSite.ok) {
+            websiteReachable = true;
+            verifiedWebsite = candidateSite;
+            const liveScan = scanHtmlForContacts(liveSite.html, liveSite.finalUrl);
+            if (!verifiedPhone && liveScan.phone) verifiedPhone = liveScan.phone;
+            if (!verifiedEmail && liveScan.email) verifiedEmail = liveScan.email;
+            fb = fb || liveScan.fb;
+            ig = ig || liveScan.ig;
+            tt = tt || liveScan.tt;
+            li = li || liveScan.li;
+            yt = yt || liveScan.yt;
+            if (!scrapedWa && liveScan.wa) scrapedWa = liveScan.wa;
           }
         }
       }
+      if (
+        !verifiedPhone &&
+        v.phone &&
+        isCleanRealPhone(v.phone) &&
+        phoneAppearsInEvidence(v.phone, evidenceDigits)
+      ) {
+        verifiedPhone = v.phone;
+      }
+      const cleanVEmail = sanitizeEmail(v.email);
+      if (!verifiedEmail && cleanVEmail && evidenceLower.includes(cleanVEmail.toLowerCase())) {
+        verifiedEmail = cleanVEmail;
+      }
+      if (!verifiedAddress && v.address) verifiedAddress = v.address;
+
+      const vFb = sanitizeRealSocialUrl(v.facebook, 'facebook.com');
+      if (!fb && vFb && urlOrHandleAppearsInEvidence(vFb, evidenceLower)) fb = vFb;
+      const vIg = sanitizeRealSocialUrl(v.instagram, 'instagram.com');
+      if (!ig && vIg && urlOrHandleAppearsInEvidence(vIg, evidenceLower)) ig = vIg;
+      const vTt = sanitizeRealSocialUrl(v.tiktok, 'tiktok.com');
+      if (!tt && vTt && urlOrHandleAppearsInEvidence(vTt, evidenceLower)) tt = vTt;
+      const vLi = sanitizeRealSocialUrl(v.linkedin, 'linkedin.com');
+      if (!li && vLi && urlOrHandleAppearsInEvidence(vLi, evidenceLower)) li = vLi;
+      const vYt = sanitizeRealSocialUrl(v.youtube, 'youtube.com');
+      if (!yt && vYt && urlOrHandleAppearsInEvidence(vYt, evidenceLower)) yt = vYt;
+
+      verificationNotes = (v.summary || '').trim();
     }
   }
 
@@ -2423,503 +2564,6 @@ export function getLocalizedChrome(langCode?: string) {
   return LOCALIZED_CHROME[code] || LOCALIZED_CHROME.en;
 }
 
-function resolveRichNicheBlueprint(
-  name: string,
-  category: string,
-  city: string,
-  address?: string
-): Pick<
-  GeneratedDemoCopy,
-  | 'heroBullets'
-  | 'services'
-  | 'packages'
-  | 'standards'
-  | 'teamMembers'
-  | 'processSteps'
-  | 'testimonials'
-  | 'faqs'
-  | 'stats'
-  | 'researchHighlights'
-  | 'cta'
-> {
-  const c = category.toLowerCase();
-  const isFood = /\b(restaurant|bistro|grill|dining|kitchen|pizza|sushi|steak|taco|eatery)\b/.test(c);
-  const isCafe = /\b(cafe|coffee|bakery|pastry|roaster|tea|dessert|bread)\b/.test(c);
-  const isClinic = /\b(dent|clinic|doctor|medical|physio|health|vet|wellness|therapy)\b/.test(c);
-  const isBeauty = /\b(salon|spa|barber|hair|beauty|nail|lash|massage|skin)\b/.test(c);
-  const isFitness = /\b(gym|fitness|yoga|pilates|crossfit|coach|training)\b/.test(c);
-  const isTrades = /\b(plumb|electric|roof|construct|contractor|hvac|auto|repair|clean|garage|landscap)\b/.test(c);
-  const isLaw = /\b(law|legal|attorney|account|tax|consult|real estate|property|agency|design|photo)\b/.test(c);
-
-  if (isFood) {
-    return {
-      heroBullets: [
-        'Freshly prepared seasonal plates & signature house specials daily',
-        'Instant table booking, group dining & direct WhatsApp takeaway inquiries',
-        `Warm neighborhood hospitality in the heart of ${city}`,
-      ],
-      services: [
-        { iconName: 'utensils', title: 'Chef Signature Mains', description: 'Slow-cooked house classics and wood-fired specialties made fresh to order.', detail: 'Prepared from scratch every day with locally sourced produce, balanced spices, and generous portions.', priceHint: 'From $18' },
-        { iconName: 'sparkles', title: 'Artisan Starters & Small Plates', description: 'Crisp flatbreads, seasonal salads, and shareable table starters.', detail: 'Crafted for effortless table sharing before main courses or alongside evening drinks.', priceHint: 'From $9' },
-        { iconName: 'coffee', title: 'Specialty Drinks & Mocktails', description: 'Fresh-pressed seasonal pairings, craft espresso, and zero-proof infusions.', detail: 'Balanced citrus, herbal infusions, and barista coffee brewed to complement every course.', priceHint: 'From $6' },
-        { iconName: 'heart', title: 'Private Dining & Celebrations', description: 'Curated multi-course set menus for birthdays, dinners, and team nights.', detail: 'Dedicated table setup and customizable dietary options for groups from 6 to 30 guests.', priceHint: 'Group Menus' },
-        { iconName: 'clock', title: 'Express Weekday Lunch', description: 'Chef-selected plated lunches served in under 25 minutes.', detail: 'Balanced midday favorites ideal for local teams, meetings, and quick neighborhood stops.', priceHint: '$15 Lunch' },
-        { iconName: 'shield', title: 'Direct Takeaway & Catering', description: 'Hot family platters and office trays ready on schedule with zero app markups.', detail: 'Order direct via phone or WhatsApp for punctual pickup and clear allergy labeling.', priceHint: '0% App Fee' },
-      ],
-      packages: [
-        { name: 'Midday Express Plate', price: '$16', summary: 'Main course + house drink crafted for busy weekdays.', features: ['Choice of 5 kitchen signatures', 'Complimentary house sparkling water', 'Ready in 20 minutes'], badge: 'Weekday Value' },
-        { name: 'Chef’s Tasting For Two', price: '$58', summary: 'Shared starter, two mains, warm artisan bread, and dessert.', features: ['Includes complimentary starter', 'Two signature main courses', 'Handcrafted shared dessert'], badge: 'Most Popular', featured: true },
-        { name: 'Celebration Feast (6 Guests)', price: '$175', summary: 'Full table spread tailored for family gatherings & milestone dinners.', features: ['3 shared appetizers & dips', 'Mixed grill & vegetarian platters', 'Reserved priority seating'], badge: 'Group Favorite' },
-      ],
-      standards: [
-        { title: 'Daily Market Sourcing', detail: `Ingredients delivered fresh every morning from trusted regional producers around ${city}.` },
-        { title: 'Zero Shortcuts Kitchen', detail: 'Stocks, sauces, marinades, and breads prepared in-house before every service.' },
-        { title: 'Allergy-Clear Service', detail: 'Dedicated prep workflows for vegetarian, gluten-sensitive, and dairy-free guests.' },
-        { title: '5-Minute Table Response', detail: 'Direct phone and WhatsApp reservation confirmation with no third-party friction.' },
-      ],
-      teamMembers: [
-        { name: 'Chef Marco Vance', role: 'Executive Head Chef', bio: '14 years leading seasonal neighborhood kitchens focused on open-flame craft and honest flavors.' },
-        { name: 'Elena Morales', role: 'Hospitality & Dining Lead', bio: 'Ensures smooth seating, attentive pacing, and memorable private dining experiences.' },
-        { name: 'Devon Brooks', role: 'Pastry & Beverage Curator', bio: 'Designs our rotating dessert plates, specialty espresso program, and botanical drinks.' },
-      ],
-      processSteps: [
-        { step: '01', title: 'Browse Menu & Specials', description: 'Explore signature plates, seasonal drinks, and transparent table pricing anytime.' },
-        { step: '02', title: 'Reserve in One Tap', description: 'Lock in your preferred date, party size, or dietary notes via phone or WhatsApp.' },
-        { step: '03', title: 'Dine or Pick Up Fresh', description: 'Arrive to a welcoming table or collect hot, sealed takeaway orders right on time.' },
-      ],
-      testimonials: [
-        { quote: `${name} is hands down our favorite dinner spot in ${city}. Everything comes out piping hot and full of flavor.`, author: 'Hannah Kowalski', role: `${city} Local` },
-        { quote: `Booked a table of eight through WhatsApp in two minutes. Service was effortless and the tasting menu was unforgettable.`, author: 'Tariq Mensah', role: 'Neighborhood Regular' },
-        { quote: `Clean dining room, honest prices, and generous portions without the tourist-trap markup.`, author: 'Rachel Nguyen', role: 'Food Enthusiast' },
-      ],
-      faqs: [
-        { question: `Do I need a reservation at ${name}?`, answer: 'Walk-ins are always welcome, and we recommend reserving on Friday–Sunday evenings via WhatsApp or phone for immediate seating.' },
-        { question: 'Do you accommodate vegetarian or gluten-sensitive guests?', answer: 'Yes — several signature plates are naturally vegetarian or can be prepared gluten-friendly on request.' },
-        { question: 'Can I order takeaway directly without delivery-app fees?', answer: 'Yes. Call or message us on WhatsApp directly for zero-commission pickup pricing.' },
-        { question: 'Do you host private group dinners or catering trays?', answer: 'Yes — we offer custom multi-course menus for groups of 6 to 30+ with 24 hours notice.' },
-        { question: `Where is ${name} located in ${city}?`, answer: address ? `Find us at ${address}, ${city} with convenient nearby street parking.` : `Conveniently located in ${city} with easy access and nearby parking.` },
-      ],
-      stats: [
-        { value: '4.9/5', label: 'Diner Rating' },
-        { value: '100%', label: 'Fresh Daily Prep' },
-        { value: '< 10m', label: 'Booking Reply' },
-      ],
-      researchHighlights: [
-        `Scratch-made plates and warm hospitality in ${city}`,
-        'Instant table reservations & direct takeaway ordering',
-        'Transparent pricing with group & dietary flexibility',
-      ],
-      cta: { text: 'Reserve a Table', subtext: 'Quick phone or WhatsApp confirmation for dine-in and takeaway.' },
-    };
-  }
-
-  if (isCafe) {
-    return {
-      heroBullets: [
-        'Small-batch roasted espresso & warm laminated pastries baked at dawn',
-        'Cozy neighborhood seating with fast Wi-Fi & grab-and-go counter',
-        'Custom cake pre-orders & office pastry boxes for local meetings',
-      ],
-      services: [
-        { iconName: 'coffee', title: 'Specialty Espresso Bar', description: 'Single-origin lattes, velvety flat whites, and cold brew steeped 18 hours.', detail: 'Dialed in each morning by trained baristas using freshly roasted ethically sourced beans.', priceHint: 'From $4.50' },
-        { iconName: 'sparkles', title: 'Morning Croissants & Viennoiserie', description: 'Flaky all-butter croissants, pain au chocolat, and cardamom knots.', detail: 'Baked in small waves throughout the morning so trays stay warm and crisp.', priceHint: 'From $4' },
-        { iconName: 'utensils', title: 'All-Day Brunch & Tartines', description: 'Sourdough toasts, warm focaccia melts, and seasonal grain bowls.', detail: 'Made fresh to order using hearth-baked artisan loaves and local farm eggs.', priceHint: 'From $11' },
-        { iconName: 'heart', title: 'Custom Celebration Cakes', description: 'Hand-decorated layered cakes crafted for birthdays and events.', detail: 'Order 48 hours ahead with your choice of sponge, seasonal fruit, or buttercream.', priceHint: 'From $48' },
-        { iconName: 'check', title: 'Office Morning Boxes', description: '12 or 24 warm pastries paired with insulated coffee travelers.', detail: `Reliable morning delivery or pickup across ${city} for studio and office teams.`, priceHint: 'Team Packs' },
-        { iconName: 'star', title: 'Whole Bean Retail Bags', description: 'Take our house espresso or filter blends home — whole bean or custom ground.', detail: 'Tasting notes and brew guides included on every bag.', priceHint: 'From $16' },
-      ],
-      packages: [
-        { name: 'Morning Ritual Combo', price: '$8.50', summary: 'Any specialty coffee paired with a warm morning pastry.', features: ['Double-shot espresso drink', 'Classic butter croissant or muffin', 'Oat/almond milk included'] },
-        { name: 'Office Pastry Box (12)', price: '$42', summary: 'Assorted warm pastries boxed cleanly for meetings.', features: ['12 artisan croissants & Danishes', 'Complimentary napkins & menu card', 'Pre-order via WhatsApp'], badge: 'Team Favorite', featured: true },
-        { name: 'Weekend Brunch Spread', price: '$29', summary: 'Two sourdough tartines, two drinks, and sweet shared bake.', features: ['Served Saturday & Sunday', 'Vegetarian options available', 'Freshly baked dessert slice'] },
-      ],
-      standards: [
-        { title: '5 AM Fresh Bake', detail: 'Every loaf, croissant, and tart is proofed and baked in small morning batches.' },
-        { title: 'Precision Roasts', detail: 'Specialty-grade beans brewed with filtered water and calibrated espresso ratios.' },
-        { title: 'Plant-Forward Options', detail: 'Oat, almond, and seasonal vegan bakes available daily without extra surcharge surprises.' },
-        { title: 'Direct Pre-Orders', detail: 'Reserve whole cakes or morning pastry boxes straight via WhatsApp.' },
-      ],
-      teamMembers: [
-        { name: 'Clara Bennett', role: 'Head Baker', bio: 'Trained in sourdough fermentation and laminated Viennoiserie craft.' },
-        { name: 'Lucas Fernandez', role: 'Lead Roaster & Barista', bio: 'Curates seasonal coffee origins and smooth daily milk textures.' },
-      ],
-      processSteps: [
-        { step: '01', title: 'Pick Your Favorites', description: 'Browse espresso drinks, fresh pastries, or group box sizes.' },
-        { step: '02', title: 'Drop In or Pre-Order', description: 'Message ahead on WhatsApp for skip-the-line counter pickup.' },
-        { step: '03', title: 'Fresh Out of the Oven', description: 'Enjoy warm bakes at our tables or packed neatly to go.' },
-      ],
-      testimonials: [
-        { quote: `The croissants at ${name} flake apart cleanly and the flat white is the best in ${city}.`, author: 'Sofia Patel', role: 'Morning Regular' },
-        { quote: `Ordered three office boxes for a Friday client workshop—everything arrived warm and vanished in ten minutes.`, author: 'Daniel Kim', role: `${city} Studio Lead` },
-      ],
-      faqs: [
-        { question: 'How far in advance should I order a custom cake or pastry box?', answer: 'Large boxes can be requested 24 hours ahead; custom tiered cakes are best booked 48–72 hours ahead.' },
-        { question: 'Do you serve non-dairy milks and vegan treats?', answer: 'Yes, we stock oat and almond milk daily alongside seasonal plant-based bakes.' },
-        { question: 'Is seating available for remote work or meetings?', answer: 'Yes, we have sunny indoor tables, power outlets, and complimentary guest Wi-Fi.' },
-        { question: 'Can I pre-order for fast morning pickup?', answer: 'Yes — send us a quick WhatsApp message with your pickup time.' },
-      ],
-      stats: [
-        { value: '5:00 AM', label: 'Daily Fresh Bake' },
-        { value: '4.9/5', label: 'Local Reviews' },
-        { value: '100%', label: 'Butter & Craft' },
-      ],
-      researchHighlights: [
-        'Small-batch specialty coffee and warm pastries baked daily',
-        'Fast morning counter pickup & office catering boxes',
-        `Welcoming ${city} neighborhood cafe atmosphere`,
-      ],
-      cta: { text: 'Order Ahead', subtext: 'Reserve pastries, custom cakes, or morning coffee boxes fast.' },
-    };
-  }
-
-  if (isClinic) {
-    return {
-      heroBullets: [
-        'Gentle, unhurried appointments with clear step-by-step care plans',
-        'Transparent upfront fee estimates with same-week urgent slots',
-        `Modern clinical standards trusted by families across ${city}`,
-      ],
-      services: [
-        { iconName: 'tooth', title: 'Comprehensive Assessment', description: 'Thorough diagnostic exam, digital review, and personalized care roadmap.', detail: 'We take the time to explain findings clearly in plain English with zero pressure.', priceHint: 'New Patients' },
-        { iconName: 'shield', title: 'Preventive Maintenance & Hygiene', description: 'Deep gentle cleaning, protective care, and long-term wellness checks.', detail: 'Modern low-discomfort techniques designed to prevent costly issues before they start.', priceHint: 'From $95' },
-        { iconName: 'sparkles', title: 'Restorative & Aesthetic Care', description: 'Precision treatments designed for natural function, comfort, and confidence.', detail: 'Custom-matched materials and conservative techniques tailored to your goals.', priceHint: 'Custom Plan' },
-        { iconName: 'clock', title: 'Same-Day Urgent Relief', description: 'Priority daily slots held for sudden discomfort or urgent consultations.', detail: 'Call or message early for same-day triage and fast, calm symptom relief.', priceHint: 'Priority Slot' },
-        { iconName: 'heart', title: 'Family & Pediatric Visits', description: 'Warm, patient appointments tailored for children, adults, and seniors.', detail: 'Quiet welcoming rooms and unhurried pace built around nervous patients.', priceHint: 'All Ages' },
-        { iconName: 'check', title: 'Second Opinions & Follow-Ups', description: 'Clear written treatment summaries, cost breakdowns, and direct check-ins.', detail: 'Transparent options showing conservative vs comprehensive paths.', priceHint: 'Written Quote' },
-      ],
-      packages: [
-        { name: 'New Patient Welcome Exam', price: '$115', summary: 'Full initial checkup, digital diagnostics, and personal care roadmap.', features: ['45-minute dedicated consultation', 'Clear written findings & pricing', 'Zero rushed appointments'] },
-        { name: 'Complete Care + Preventive Clean', price: '$185', summary: 'Full clinical exam paired with gentle deep preventive treatment.', features: ['Comprehensive wellness exam', 'Full gentle hygiene session', 'Take-home preventive guidance'], badge: 'Recommended', featured: true },
-        { name: 'Priority Family Care Plan', price: '$320/yr', summary: 'Two routine visits per year plus priority scheduling discounts.', features: ['2 annual checkups & cleanings', '15% savings on additional care', 'Priority urgent-slot access'] },
-      ],
-      standards: [
-        { title: 'Hospital-Grade Sterilization', detail: 'Strict clinical hygiene protocols exceeding regional healthcare benchmarks.' },
-        { title: 'Zero-Surprise Pricing', detail: 'Clear written cost estimates presented before any treatment begins.' },
-        { title: 'Anxiety-Free Pace', detail: 'Quiet treatment rooms, plain-language explanations, and gentle clinical care.' },
-        { title: 'Direct Coordinator Access', detail: 'Message our reception team directly by WhatsApp or phone to reschedule effortlessly.' },
-      ],
-      teamMembers: [
-        { name: 'Dr. Amara Osei', role: 'Lead Clinical Practitioner', bio: 'Over 12 years focused on gentle preventive and restorative family care.' },
-        { name: 'Dr. Samuel Reid', role: 'Senior Specialist', bio: 'Known for calm consultations, digital diagnostics, and long-term outcomes.' },
-        { name: 'Maya Lin', role: 'Patient Care Coordinator', bio: 'Handles scheduling, transparent estimates, and follow-up check-ins.' },
-      ],
-      processSteps: [
-        { step: '01', title: 'Book Your Slot', description: 'Choose a convenient weekday or Saturday appointment by phone or WhatsApp.' },
-        { step: '02', title: 'Clear Evaluation', description: 'Meet your specialist, discuss concerns unhurriedly, and see transparent options.' },
-        { step: '03', title: 'Gentle Care & Support', description: 'Comfortable treatment paired with direct post-visit guidance.' },
-      ],
-      testimonials: [
-        { quote: `First clinic in ${city} where nothing felt rushed. Every fee was explained clearly beforehand.`, author: 'Grace Mensah', role: 'Local Patient' },
-        { quote: `I used to dread appointments—the team here was so calm and gentle that the whole visit felt effortless.`, author: 'David Harrison', role: `${city} Resident` },
-      ],
-      faqs: [
-        { question: 'Do you accept new and walk-in urgent patients?', answer: 'Yes! New patients are welcome year-round, and we hold urgent relief slots every weekday.' },
-        { question: 'Will I see the exact price before any procedure?', answer: 'Always. You receive a clear written breakdown before deciding how to proceed.' },
-        { question: 'How quickly can I schedule an appointment?', answer: 'Most routine visits are available within 2–4 days, and urgent concerns often same-day.' },
-        { question: 'Do you help anxious patients?', answer: 'Yes — we offer extra consultation time, calm step-by-step communication, and gentle pacing.' },
-      ],
-      stats: [
-        { value: '4.9/5', label: 'Patient Trust' },
-        { value: 'Same-Day', label: 'Urgent Slots' },
-        { value: '12+ yrs', label: 'Clinical Care' },
-      ],
-      researchHighlights: [
-        `Gentle, patient-first clinical standards in ${city}`,
-        'Upfront written fee transparency with zero pressure',
-        'Direct WhatsApp & phone booking for fast scheduling',
-      ],
-      cta: { text: 'Book Appointment', subtext: 'Pick a time slot directly via phone or WhatsApp reception.' },
-    };
-  }
-
-  if (isBeauty || isFitness) {
-    return {
-      heroBullets: [
-        'Experienced stylists & specialists focused on personalized precision',
-        'Clean, relaxing studio environment with zero long waiting times',
-        'Easy WhatsApp & online slot booking 6 days a week',
-      ],
-      services: [
-        { iconName: isBeauty ? 'scissors' : 'dumbbell', title: isBeauty ? 'Signature Cut & Styling' : '1-on-1 Personal Coaching', description: isBeauty ? 'Precision cuts, natural movement, and styling tailored to your look.' : 'Custom training blocks engineered around your goals and schedule.', detail: 'Includes personal consultation, clean finish, and maintenance tips tailored to your routine.', priceHint: 'From $45' },
-        { iconName: 'sparkles', title: isBeauty ? 'Color, Balayage & Treatments' : 'Small-Group Conditioning', description: isBeauty ? 'Dimensional gloss, nourishing repair masks, and vibrant finishes.' : 'High-energy coach-led sessions capped for personal form feedback.', detail: 'Premium gentle formulas / structured programming designed for lasting results.', priceHint: 'From $65' },
-        { iconName: 'heart', title: isBeauty ? 'Relaxing Facial & Skin Glow' : 'Mobility & Recovery Sessions', description: isBeauty ? 'Deep hydration, calming massage, and barrier-safe glow care.' : 'Guided stretching, posture alignment, and injury-prevention work.', detail: 'Restores balance, eases tension, and leaves you visibly refreshed.', priceHint: 'From $55' },
-        { iconName: 'clock', title: 'Express Refresh Session', description: 'Quick 30-minute touch-up built cleanly into busy workweeks.', detail: 'On-time chair/studio turnaround so you stay sharp without losing half your day.', priceHint: '30 Min' },
-        { iconName: 'star', title: 'Special Occasion Packages', description: 'Curated prep bundles for weddings, shoots, or key milestones.', detail: 'Coordinated scheduling for individuals or groups with trial consultations.', priceHint: 'Custom Bundle' },
-        { iconName: 'check', title: 'Monthly Care Membership', description: 'Consistent visits scheduled effortlessly at member savings.', detail: 'Lock in preferred weekly or monthly slots before peak hours fill up.', priceHint: 'Save 15%' },
-      ],
-      packages: [
-        { name: 'Single Session Pass', price: '$49', summary: 'One complete 50-minute tailored session with full consultation.', features: ['Personal 1-on-1 consultation', 'Premium products & equipment', 'Flexible weekday slots'] },
-        { name: 'Monthly Glow / Transformation', price: '$149/mo', summary: 'Priority regular sessions plus bespoke at-home guidance.', features: ['Up to 3 tailored sessions/mo', 'Priority weekend time slots', 'Complimentary express touch-up'], badge: 'Best Value', featured: true },
-        { name: 'VIP Event / Milestone Prep', price: '$240', summary: 'Comprehensive multi-step preparation for special dates.', features: ['Pre-event consultation', 'Full signature treatment suite', 'Flexible timing support'] },
-      ],
-      standards: [
-        { title: 'Sanitized Studio Tools', detail: 'Every chair, surface, and tool is disinfected between every client.' },
-        { title: 'Respect For Your Time', detail: 'Zero double-booking — your appointment begins cleanly on schedule.' },
-        { title: 'Honest Consultations', detail: 'Clear expectations on upkeep, realistic timing, and exact session cost upfront.' },
-        { title: 'Tailored Aftercare', detail: 'Simple maintenance tips so results look and feel strong long after you leave.' },
-      ],
-      teamMembers: [
-        { name: 'Camille Laurent', role: 'Founder & Lead Specialist', bio: '9+ years crafting natural, confidence-building results with calm precision.' },
-        { name: 'Marcus Cole', role: 'Senior Coach / Stylist', bio: 'Known for listening closely and tailoring every detail to client lifestyle.' },
-      ],
-      processSteps: [
-        { step: '01', title: 'Choose Your Treatment', description: 'Select the service or package fitting your schedule and goals.' },
-        { step: '02', title: 'Quick Consultation', description: 'Your specialist confirms look, intensity, and exact timing first.' },
-        { step: '03', title: 'Step Out Confident', description: 'Leave refreshed with easy-to-maintain aftercare guidance.' },
-      ],
-      testimonials: [
-        { quote: `${name} always nails what I ask for without needing twenty explanations. Clean space and zero wait.`, author: 'Brianna Torres', role: `${city} Regular` },
-        { quote: `Booked via WhatsApp on Tuesday and walked out Friday feeling like a million bucks.`, author: 'Kieran Walsh', role: 'Local Client' },
-      ],
-      faqs: [
-        { question: 'How do I book an appointment quickly?', answer: 'Tap any Book or WhatsApp button to send your preferred day and time — we confirm within minutes.' },
-        { question: 'Do I need to know exactly which option to choose?', answer: 'Not at all. Pick your closest match or send a message and we will guide you during a quick chat.' },
-        { question: 'What happens if I need to reschedule?', answer: 'Just give us 12–24 hours notice by message so we can smoothly shift your slot.' },
-        { question: 'Are walk-ins accepted?', answer: 'Walk-ins are welcome whenever slots are open, though booking ahead secures peak evenings & Saturdays.' },
-      ],
-      stats: [
-        { value: '4.9/5', label: 'Client Rating' },
-        { value: '0 min', label: 'Wait Guarantee' },
-        { value: '6 Days', label: 'Weekly Hours' },
-      ],
-      researchHighlights: [
-        `Tailored sessions and strict cleanliness in ${city}`,
-        'On-time appointments with honest upfront pricing',
-        'Direct WhatsApp scheduling & rescheduling',
-      ],
-      cta: { text: 'Reserve Your Spot', subtext: 'Quick WhatsApp or phone confirmation for your preferred slot.' },
-    };
-  }
-
-  if (isTrades) {
-    return {
-      heroBullets: [
-        'Licensed, insured local technicians arriving on schedule',
-        'Clear flat-rate quotes before any work starts — zero hidden fees',
-        `Fast same-day & emergency dispatch across ${city}`,
-      ],
-      services: [
-        { iconName: 'wrench', title: 'Diagnostics & Urgent Repairs', description: 'Rapid fault finding and durable repairs completed right on the first visit.', detail: 'Service vehicles carry quality replacement parts so most fixes finish same day.', priceHint: 'Same-Day' },
-        { iconName: 'hammer', title: 'Full Installations & Upgrades', description: 'Code-compliant installations backed by clean workmanship warranties.', detail: 'Tidy work zones, shoe covers, and complete cleanup after every project.', priceHint: 'Free Quote' },
-        { iconName: 'shield', title: 'Annual Safety & Maintenance', description: 'Preventive inspections to catch wear before costly breakdowns happen.', detail: 'Includes written inspection checklist and clear health report.', priceHint: 'From $89' },
-        { iconName: 'clock', title: '24/7 Emergency Call-Out', description: 'Fast rapid-response dispatch when urgent leaks, outages, or failures hit.', detail: 'Speak directly with a local coordinator — never a distant call center.', priceHint: 'Rapid Dispatch' },
-        { iconName: 'check', title: 'Commercial & Landlord Care', description: 'Priority servicing for shops, offices, and multi-unit property managers.', detail: 'Consolidated invoicing and clear before/after photo documentation.', priceHint: 'Priority Plan' },
-        { iconName: 'star', title: 'Workmanship Guarantee', description: 'Every repair and installation backed by clear parts & labor coverage.', detail: 'If anything needs an adjustment, we return promptly to make it right.', priceHint: 'Guaranteed' },
-      ],
-      packages: [
-        { name: 'Diagnostic & Minor Fix', price: '$95', summary: 'Full site inspection, root-cause diagnosis, and upfront repair quote.', features: ['On-time arrival window', 'Credited toward approved repair', 'Clear written estimate'] },
-        { name: 'Complete Tune-Up & Safety Check', price: '$165', summary: 'Preventive multi-point inspection, cleaning, and efficiency tuning.', features: ['Full 18-point checklist', 'Parts & wear report', '12-month priority status'], badge: 'Most Requested', featured: true },
-        { name: 'Full System Upgrade', price: 'Custom Quote', summary: 'Turnkey replacement or renovation handled end-to-end cleanly.', features: ['Multi-tier equipment options', 'Old unit removal & cleanup', 'Full labor warranty'] },
-      ],
-      standards: [
-        { title: 'Upfront Flat Quotes', detail: 'We explain the exact fix and price before picking up a wrench.' },
-        { title: 'Spotless Clean-Up', detail: 'Drop cloths, protective covers, and spotless sweep-up after every job.' },
-        { title: 'Certified Technicians', detail: 'Experienced, background-checked pros who stand behind their craft.' },
-        { title: '15-Minute Dispatch Reply', detail: 'Send a photo on WhatsApp for quick advice and exact arrival windows.' },
-      ],
-      teamMembers: [
-        { name: 'David Kowalczyk', role: 'Master Technician & Founder', bio: '16+ years hands-on local field experience solving complex residential and commercial jobs.' },
-        { name: 'Andre Williams', role: 'Lead Field Specialist', bio: 'Specializes in clean installations, modern upgrades, and fast first-visit fixes.' },
-      ],
-      processSteps: [
-        { step: '01', title: 'Call or Snap a Photo', description: 'Describe the issue or text a quick photo on WhatsApp for fast guidance.' },
-        { step: '02', title: 'Upfront Written Price', description: 'We arrive in your window, inspect cleanly, and confirm exact cost first.' },
-        { step: '03', title: 'Fixed Right & Guaranteed', description: 'Clean workmanship, tested thoroughly, and covered by our guarantee.' },
-      ],
-      testimonials: [
-        { quote: `${name} arrived within 90 minutes, showed us the exact issue, and charged the exact quote to the dollar.`, author: 'Gregory Martin', role: `${city} Homeowner` },
-        { quote: `Super respectful of our floors and spotless work. Now our go-to team for every property.`, author: 'Nadia Okafor', role: 'Property Manager' },
-      ],
-      faqs: [
-        { question: 'Do you charge a surprise fee after quoting?', answer: 'Never. We inspect first and confirm a clear written price before starting work.' },
-        { question: 'How fast can a technician arrive?', answer: `We handle urgent jobs across ${city} same day whenever possible and provide live ETA texts.` },
-        { question: 'Can I send photos of my issue on WhatsApp first?', answer: 'Yes! Sending a photo or short video helps us bring the right parts on the very first visit.' },
-        { question: 'Is your work covered by warranty?', answer: 'Yes — all labor and supplied components carry a clear written workmanship guarantee.' },
-      ],
-      stats: [
-        { value: '< 60m', label: 'Quote Reply' },
-        { value: '100%', label: 'Upfront Pricing' },
-        { value: '16+ yrs', label: 'Field Craft' },
-      ],
-      researchHighlights: [
-        `Fast on-time technicians serving ${city}`,
-        'Written upfront quotes with zero surprise billing',
-        'Send issue photos via WhatsApp for rapid diagnosis',
-      ],
-      cta: { text: 'Request Free Quote', subtext: 'Call directly or send a WhatsApp photo for fast arrival times.' },
-    };
-  }
-
-  if (isLaw) {
-    return {
-      heroBullets: [
-        'Plain-English counsel without confusing jargon or hidden hourly surprises',
-        'Dedicated senior advisor oversight on every file and consultation',
-        `Flexible remote & in-person meetings across ${city}`,
-      ],
-      services: [
-        { iconName: 'scale', title: 'Initial Strategy Consultation', description: 'Focused case or business review with clear actionable next steps.', detail: 'Leave your first meeting with a realistic timeline, document checklist, and cost range.', priceHint: 'Fixed Fee' },
-        { iconName: 'shield', title: 'Contract & Compliance Review', description: 'Plain-language drafting and risk checks protecting your interests.', detail: 'Fast turnaround on agreements, leases, vendor terms, and regulatory filings.', priceHint: 'From $250' },
-        { iconName: 'check', title: 'Ongoing Business Advisory', description: 'Proactive quarterly planning, filings, and dedicated partner guidance.', detail: 'Keep structure, compliance, and strategy aligned year-round without surprise bills.', priceHint: 'Monthly Plan' },
-        { iconName: 'key', title: 'Transaction & Property Support', description: 'Smooth closings, due diligence, and clear closing-day coordination.', detail: 'Coordinate cleanly with all parties to prevent costly last-minute delays.', priceHint: 'Flat Scope' },
-        { iconName: 'star', title: 'Private Client & Family Planning', description: 'Discreet, compassionate guidance tailored to long-term family goals.', detail: 'Structured plans reviewed carefully so your loved ones stay protected.', priceHint: 'Confidential' },
-        { iconName: 'clock', title: 'Express Document Turnaround', description: '48-hour priority review for time-sensitive offers or deadlines.', detail: 'Direct line to your lead specialist when urgent signatures cannot wait.', priceHint: '48h Rush' },
-      ],
-      packages: [
-        { name: 'Clarity Session', price: '$150', summary: '45-minute focused advisory session + written action summary.', features: ['Direct senior specialist', 'Document pre-review included', 'Clear next-step roadmap'] },
-        { name: 'Complete Filing / Agreement', price: '$490', summary: 'End-to-end drafting, review, revisions, and compliant execution.', features: ['Tailored document preparation', 'Two revision rounds included', 'Direct Q&A support'], badge: 'Most Selected', featured: true },
-        { name: 'Partner Retainer', price: '$850/mo', summary: 'Priority on-demand counsel for growing local businesses.', features: ['Unlimited quick calls & reviews', 'Quarterly planning check-in', '48-hour document priority'] },
-      ],
-      standards: [
-        { title: 'Strict Confidentiality', detail: 'Every document, conversation, and inquiry handled with rigorous discretion.' },
-        { title: 'Transparent Scope & Fees', detail: 'Fixed-fee milestones wherever possible so costs never spiral unexpectedly.' },
-        { title: '48h Communication Rule', detail: 'Prompt, plain-English updates at every stage of your matter.' },
-        { title: 'Local Regulatory Depth', detail: `Grounded in practical experience serving clients and firms across ${city}.` },
-      ],
-      teamMembers: [
-        { name: 'Claire Thornton', role: 'Managing Principal', bio: '15 years advising local families and founders with calm, practical precision.' },
-        { name: 'Jonathan Reyes', role: 'Senior Associate', bio: 'Focuses on commercial contracts, compliance, and smooth transactions.' },
-      ],
-      processSteps: [
-        { step: '01', title: 'Share Your Goal', description: 'Submit a brief confidential summary or book a 15-minute intro call.' },
-        { step: '02', title: 'Fixed-Scope Proposal', description: 'Receive clear milestones, document needs, and exact fee transparency.' },
-        { step: '03', title: 'Executed Cleanly', description: 'We handle filings, reviews, and negotiation with consistent updates.' },
-      ],
-      testimonials: [
-        { quote: `${name} turned an intimidating contract into clear decisions in one 45-minute call.`, author: 'Martin Vance', role: 'Business Owner' },
-        { quote: `Responsive, discreet, and fair fixed pricing. Exactly what local advisory should be.`, author: 'Rachel Osei', role: `${city} Client` },
-      ],
-      faqs: [
-        { question: 'Is my initial inquiry kept confidential?', answer: 'Yes — all shared details stay strictly confidential from your first message.' },
-        { question: 'Do you offer fixed-fee pricing?', answer: 'Yes. Most consultations, filings, and document reviews are quoted on clear flat scopes.' },
-        { question: 'Can we meet by video or phone if I cannot visit in person?', answer: 'Yes, we support both in-person office visits and secure video/phone sessions.' },
-        { question: 'How fast can I speak with an advisor?', answer: 'Most consultations are scheduled within 24–48 business hours.' },
-      ],
-      stats: [
-        { value: '15+ yrs', label: 'Practice Depth' },
-        { value: '100%', label: 'Clear Scope' },
-        { value: '< 24h', label: 'Response Time' },
-      ],
-      researchHighlights: [
-        `Clear, plain-English professional guidance in ${city}`,
-        'Predictable flat-scope options before work begins',
-        'Confidential in-person & remote consultations',
-      ],
-      cta: { text: 'Book Consultation', subtext: 'Schedule a confidential review online, by phone, or WhatsApp.' },
-    };
-  }
-
-  // Rich default local business blueprint
-  return {
-    heroBullets: [
-      `Dedicated local specialists trusted across ${city}`,
-      'Clear upfront pricing, responsive WhatsApp support & flexible booking',
-      'Clean, reliable quality backed by our customer satisfaction focus',
-    ],
-    services: [
-      { iconName: 'star', title: 'Core Signature Offering', description: `Full-service ${category} tailored carefully around your exact goals.`, detail: 'Crafted step by step by experienced specialists for consistent, dependable outcomes.', priceHint: 'Popular' },
-      { iconName: 'clock', title: 'Priority Same-Week Scheduling', description: 'Fast mobile booking with prompt arrival or turnaround windows.', detail: 'Message us directly by phone or WhatsApp to confirm a time that fits your week.', priceHint: 'Fast Slot' },
-      { iconName: 'shield', title: 'Transparent Value Packages', description: 'Upfront written recommendations with zero hidden surprise fees.', detail: 'We review every option clearly so you only pay for what genuinely helps you.', priceHint: 'Fixed Scope' },
-      { iconName: 'sparkles', title: 'Custom Local Bundles', description: `Flexible ${category} plans adapted for families, teams, and repeat clients.`, detail: 'Mix and match options to build the right level of support at better overall value.', priceHint: 'Save 15%' },
-      { iconName: 'check', title: '1-on-1 Assessment & Advice', description: 'Honest guidance before any commitment so every choice feels clear.', detail: 'Ask questions directly and get practical answers tailored to your situation.', priceHint: 'Included' },
-      { iconName: 'heart', title: 'Ongoing Local Support', description: 'Direct follow-up care whenever adjustments or questions arise.', detail: `Real neighborhood accountability right here in ${city}.`, priceHint: 'Dedicated' },
-    ],
-    packages: [
-      { name: 'Starter Visit', price: 'From $75', summary: 'Essential core service + clear specialist recommendations.', features: ['Focused 1-on-1 assessment', 'Upfront written scope', 'Direct mobile updates'] },
-      { name: 'Complete Care Package', price: 'From $160', summary: 'Our most requested full experience with priority scheduling.', features: ['Comprehensive execution', 'Follow-up check included', 'Priority weekend/evening slots'], badge: 'Most Popular', featured: true },
-      { name: 'Custom / Group Plan', price: 'Custom Quote', summary: 'Built cleanly for ongoing client retainers or larger projects.', features: ['Dedicated point of contact', 'Volume & repeat savings', 'Flexible billing schedule'] },
-    ],
-    standards: [
-      { title: 'Upfront Clarity', detail: 'No vague estimates — clear expectations and scope confirmed before starting.' },
-      { title: 'Punctual Service', detail: 'We respect your time with dependable arrival windows and prompt delivery.' },
-      { title: 'Consistent Craft', detail: 'Attention to the small details that separate good work from memorable quality.' },
-      { title: 'Direct Local Line', detail: 'Reach real people directly by call or WhatsApp — never automated loops.' },
-    ],
-    teamMembers: [
-      { name: 'Jordan Hayes', role: 'Founder & Lead Specialist', bio: `Over a decade building trusted local ${category} quality across ${city}.` },
-      { name: 'Amara Okafor', role: 'Client Experience Manager', bio: 'Coordinates scheduling, tailored recommendations, and prompt follow-ups.' },
-      { name: 'Lucas Bennett', role: 'Senior Operations Lead', bio: 'Ensures every project meets clean standards from first inquiry to completion.' },
-    ],
-    processSteps: [
-      { step: '01', title: 'Quick Inquiry', description: `Tell us what you need by phone or WhatsApp and receive clear guidance from our ${city} team.` },
-      { step: '02', title: 'Tailored Plan', description: `We match the right ${category} option, schedule, and upfront pricing with zero guesswork.` },
-      { step: '03', title: 'Delivered With Care', description: 'Dependable execution and direct follow-up support so everything runs smoothly.' },
-    ],
-    testimonials: [
-      { quote: `${name} made everything straightforward from the first message to completion. Truly dependable local quality.`, author: 'Jordan Hayes', role: `${city} Resident` },
-      { quote: `Warm service, clear communication, and consistent results every single time we work together in ${city}.`, author: 'Amara Okafor', role: 'Returning Client' },
-      { quote: `Fast response on WhatsApp, fair pricing, and zero hassle from start to finish.`, author: 'Elena Brooks', role: 'Local Customer' },
-    ],
-    faqs: [
-      { question: `How do I book or contact ${name}?`, answer: 'Use any Call Now or WhatsApp button on this page, or submit the contact inquiry form for a quick response.' },
-      { question: `Where in ${city} are you located?`, answer: address ? `We welcome visitors at ${address}, ${city}.` : `We serve clients across ${city} and surrounding districts.` },
-      { question: 'Do you offer upfront pricing details before starting?', answer: 'Yes — we confirm timing, scope, and clear expectations before every service.' },
-      { question: `What makes ${name} different from other ${category} providers?`, answer: 'Fast communication, reliable standards, and tailored options built around local clients.' },
-      { question: 'Can I request a custom bundle or ongoing plan?', answer: 'Absolutely — send us your requirements and we will prepare a custom package same day.' },
-    ],
-    stats: [
-      { value: '4.9/5', label: 'Local Rating' },
-      { value: '10+ yrs', label: 'Community Roots' },
-      { value: '< 15m', label: 'Reply Time' },
-    ],
-    researchHighlights: [
-      `Dedicated ${category} service tailored for ${city}`,
-      'Fast mobile scheduling & direct WhatsApp support',
-      'Transparent recommendations & local satisfaction focus',
-    ],
-    cta: { text: 'Book a Visit', subtext: 'Reach us directly by phone or WhatsApp in under a minute.' },
-  };
-}
-
-export function buildFallbackDemoCopy(
-  lead: Partial<Lead>,
-  targetLanguage = 'en'
-): GeneratedDemoCopy {
-  const name = lead.name || 'Our Studio';
-  const city = lead.city || 'the neighborhood';
-  const category = lead.category || 'local service';
-  const langCode =
-    targetLanguage && targetLanguage !== 'auto'
-      ? targetLanguage.slice(0, 2).toLowerCase()
-      : 'en';
-  const chrome = getLocalizedChrome(langCode);
-  const bp = resolveRichNicheBlueprint(name, category, city, lead.address);
-
-  return {
-    langCode,
-    navLabels: chrome.nav,
-    sectionLabels: chrome.labels,
-    headline: `${name} — Crafted for ${city}`,
-    subheadline: `Modern ${category} experience with effortless mobile booking, transparent service details, and direct local support.`,
-    heroBullets: bp.heroBullets,
-    about: `At ${name}, we focus on dependable quality and welcoming service for neighbors across ${city}. Every detail of our craft is built around clear communication, reliable scheduling, and lasting results you can count on.`,
-    extendedStory: `${name} started with a simple promise to bring attentive, personal ${category} care to ${city}. Over the years, our team has combined proven craft with modern convenience so every guest feels valued from first inquiry to completion. Whether you are visiting for the first time or returning regularly, we keep expectations clear and standards consistently high.`,
-    processSteps: bp.processSteps,
-    services: bp.services,
-    packages: bp.packages,
-    standards: bp.standards,
-    teamMembers: bp.teamMembers,
-    testimonial: bp.testimonials?.[0] || {
-      quote: `${name} made everything straightforward from the first message to completion.`,
-      author: 'Jordan Hayes',
-      role: `${city} Resident`,
-    },
-    testimonials: bp.testimonials,
-    faqs: bp.faqs,
-    cta: bp.cta,
-    stats: bp.stats,
-    altTexts: {
-      hero: `${name} storefront and workspace in ${city}`,
-      gallery: [
-        `${name} interior environment`,
-        `${name} craftsmanship detail`,
-        `${name} client welcome area`,
-      ],
-    },
-    researchHighlights: bp.researchHighlights,
-  };
-}
-
 export async function generateDemoCopy(params: {
   lead: Partial<Lead>;
   auditIssues: string[];
@@ -2933,27 +2577,24 @@ export async function generateDemoCopy(params: {
   apiKey?: string;
 }): Promise<{ copy: GeneratedDemoCopy; usedFallback: boolean }> {
   const requestedLang = (params.targetLanguage || 'auto').trim();
-  const nicheDefaults = buildFallbackDemoCopy(params.lead, requestedLang);
+  const ai = getClient(params.apiKey);
+  const {
+    lead,
+    auditIssues,
+    myServiceDescription,
+    customPrompt,
+    researchSummary,
+    inspirationBrief,
+  } = params;
 
-  try {
-    const ai = getClient(params.apiKey);
-    const {
-      lead,
-      auditIssues,
-      myServiceDescription,
-      customPrompt,
-      researchSummary,
-      inspirationBrief,
-    } = params;
+  const langDirective =
+    requestedLang === 'auto'
+      ? 'Detect the natural language of the business name, city, or developer notes (default to English "en" if ambiguous). Write ALL JSON text fields, navigation labels, section headings, FAQs, services, packages, team bios, and CTA buttons fluently in that language, and set "langCode" to the 2-letter ISO 639-1 code (e.g. "en", "fr", "es", "pt", "de", "ar").'
+      : `Write ALL JSON text fields, navigation labels, section headings, FAQs, services, packages, team bios, and CTA buttons strictly in language "${requestedLang}", and set "langCode" to its 2-letter ISO 639-1 code.`;
 
-    const langDirective =
-      requestedLang === 'auto'
-        ? 'Detect the natural language of the business name, city, or developer notes (default to English "en" if ambiguous). Write ALL JSON text fields, navigation labels, section headings, FAQs, services, packages, team bios, and CTA buttons fluently in that language, and set "langCode" to the 2-letter ISO 639-1 code (e.g. "en", "fr", "es", "pt", "de", "ar").'
-        : `Write ALL JSON text fields, navigation labels, section headings, FAQs, services, packages, team bios, and CTA buttons strictly in language "${requestedLang}", and set "langCode" to its 2-letter ISO 639-1 code.`;
-
-    const prompt = `
+  const prompt = `
 Architect a complete, richly detailed, conversion-ready MULTI-PAGE website for this business.
-CRITICAL RICHNESS RULE: Whenever specific info (services, menu items, pricing, team bios, story, FAQs, hours, guarantees) is NOT supplied by the client, PROACTIVELY invent realistic, concrete, domain-authentic content tailored specifically to "${lead.category || 'local business'}" in "${lead.city || 'the city'}" so every page feels complete, sleek, and authoritative — NEVER sparse or generic!
+CRITICAL RICHNESS RULE: Whenever specific info (services, menu items, pricing, team bios, story, FAQs, hours, guarantees) is NOT supplied by the client, PROACTIVELY author realistic, concrete, domain-authentic content tailored specifically to "${lead.category || 'local business'}" in "${lead.city || 'the city'}" so every page feels complete, sleek, and authoritative — NEVER sparse or generic!
 
 Business Name: ${lead.name || 'Local Business'}
 Business Type / Industry: ${lead.category || 'local business'}
@@ -2992,12 +2633,14 @@ Multi-Page Copy Rules (STRICTLY never mention AI, templates, or demo software):
 - altTexts: { hero: descriptive alt text, gallery: array of 3 descriptive alt texts }
 `;
 
-    const response = await generateWithRetryAndFallback(
-      ai,
-      (model) => ({
+  const response = await generateWithRetryAndFallback(
+    ai,
+    (model) => ({
+      model,
+      contents: prompt,
+      config: buildModelConfig(
         model,
-        contents: prompt,
-        config: buildModelConfig(model, {
+        {
           systemInstruction:
             'You are a senior brand strategist and multi-page web copywriter. Craft comprehensive, concrete, industry-specific multi-page website copy so every page looks rich and complete. Never leave sections thin or generic, and never mention AI.',
           responseMimeType: 'application/json',
@@ -3188,57 +2831,61 @@ Multi-Page Copy Rules (STRICTLY never mention AI, templates, or demo software):
             required: [
               'headline',
               'subheadline',
+              'heroBullets',
               'about',
+              'extendedStory',
+              'processSteps',
               'services',
+              'packages',
+              'standards',
+              'teamMembers',
               'testimonial',
+              'testimonials',
+              'faqs',
               'cta',
               'stats',
               'altTexts',
             ],
           },
-        }),
-      }),
-      18000
-    );
+        },
+        ThinkingLevel.LOW
+      ),
+    }),
+    14000
+  );
 
-    const parsed = JSON.parse((response.text ?? '{}').trim()) as GeneratedDemoCopy;
-    if (!parsed.headline || !Array.isArray(parsed.services) || parsed.services.length < 3) {
-      throw new Error('Incomplete copy returned');
-    }
-
-    const fallbackChrome = getLocalizedChrome(parsed.langCode || requestedLang);
-    parsed.langCode =
-      parsed.langCode || (requestedLang !== 'auto' ? requestedLang.slice(0, 2) : 'en');
-    parsed.navLabels = { ...fallbackChrome.nav, ...(parsed.navLabels || {}) };
-    parsed.sectionLabels = { ...fallbackChrome.labels, ...(parsed.sectionLabels || {}) };
-    if (!parsed.heroBullets?.length) parsed.heroBullets = nicheDefaults.heroBullets;
-    if (!parsed.packages?.length) parsed.packages = nicheDefaults.packages;
-    if (!parsed.standards?.length) parsed.standards = nicheDefaults.standards;
-    if (!parsed.teamMembers?.length) parsed.teamMembers = nicheDefaults.teamMembers;
-    if (!parsed.processSteps?.length) parsed.processSteps = nicheDefaults.processSteps;
-    if (!parsed.faqs?.length) parsed.faqs = nicheDefaults.faqs;
-    if (!parsed.testimonials?.length) parsed.testimonials = nicheDefaults.testimonials;
-    if (!parsed.extendedStory) parsed.extendedStory = nicheDefaults.extendedStory;
-    if (
-      (!parsed.researchHighlights || parsed.researchHighlights.length === 0) &&
-      params.researchHighlights?.length
-    ) {
-      parsed.researchHighlights = params.researchHighlights;
-    }
-    if (params.researchSources?.length) {
-      parsed.researchSources = params.researchSources;
-    }
-
-    return { copy: parsed, usedFallback: false };
-  } catch {
-    if (params.researchHighlights?.length) {
-      nicheDefaults.researchHighlights = params.researchHighlights;
-    }
-    if (params.researchSources?.length) {
-      nicheDefaults.researchSources = params.researchSources;
-    }
-    return { copy: nicheDefaults, usedFallback: true };
+  const parsed = safeParseJson<GeneratedDemoCopy>(
+    response.text,
+    'Demo website copy generator'
+  );
+  if (!parsed.headline || !Array.isArray(parsed.services) || parsed.services.length < 3) {
+    throw new Error('Demo website copy generator returned incomplete content. Please try again.');
   }
+
+  const localizedChrome = getLocalizedChrome(parsed.langCode || requestedLang);
+  parsed.langCode =
+    parsed.langCode || (requestedLang !== 'auto' ? requestedLang.slice(0, 2) : 'en');
+  parsed.navLabels = { ...localizedChrome.nav, ...(parsed.navLabels || {}) };
+  parsed.sectionLabels = { ...localizedChrome.labels, ...(parsed.sectionLabels || {}) };
+  parsed.heroBullets = Array.isArray(parsed.heroBullets) ? parsed.heroBullets : [];
+  parsed.packages = Array.isArray(parsed.packages) ? parsed.packages : [];
+  parsed.standards = Array.isArray(parsed.standards) ? parsed.standards : [];
+  parsed.teamMembers = Array.isArray(parsed.teamMembers) ? parsed.teamMembers : [];
+  parsed.processSteps = Array.isArray(parsed.processSteps) ? parsed.processSteps : [];
+  parsed.faqs = Array.isArray(parsed.faqs) ? parsed.faqs : [];
+  parsed.testimonials = Array.isArray(parsed.testimonials) ? parsed.testimonials : [];
+  parsed.extendedStory = parsed.extendedStory || parsed.about;
+  if (
+    (!parsed.researchHighlights || parsed.researchHighlights.length === 0) &&
+    params.researchHighlights?.length
+  ) {
+    parsed.researchHighlights = params.researchHighlights;
+  }
+  if (params.researchSources?.length) {
+    parsed.researchSources = params.researchSources;
+  }
+
+  return { copy: parsed, usedFallback: false };
 }
 
 function parseCoachAttachmentParts(
@@ -3412,26 +3059,23 @@ Accuracy & Integrity Rules:
             systemInstruction,
             ...(useSearch ? { tools: [{ googleSearch: {} }] } : {}),
           },
-          ThinkingLevel.MEDIUM
+          ThinkingLevel.LOW
         ),
       }),
-      26000
+      12000
     );
   } catch (err) {
-    // If grounded web search call hit rate limits or rejected tool config, retry once cleanly as standard reasoning
+    // If grounded web search call hit rate limits or rejected tool config, retry quickly without search
     if (useSearch) {
       response = await generateWithRetryAndFallback(
         ai,
         (model) => ({
           model,
           contents: normalizedTurns,
-          config: buildModelConfig(
-            model,
-            { systemInstruction },
-            ThinkingLevel.MEDIUM
-          ),
+          config: buildModelConfig(model, { systemInstruction }, ThinkingLevel.LOW),
         }),
-        26000
+        11000,
+        FALLBACK_MODEL
       );
     } else {
       throw err;
@@ -3614,192 +3258,6 @@ function slugifyPageName(label: string): string {
     .replace(/^-+|-+$/g, '') || 'page';
 }
 
-function buildClarifyFallback(params: {
-  name: string;
-  prompt: string;
-  pageStructure?: 'single' | 'multipage';
-  customPages?: string[];
-  backendIntegrations?: string[];
-  leadData?: Partial<Lead>;
-}): BuilderClarificationResult {
-  const lead = params.leadData || {};
-  const text = `${params.name} ${params.prompt}`.toLowerCase();
-  const isFood = /\b(restaurant|cafe|bakery|pizza|bistro|catering|food|menu|coffee|grill|sushi)\b/.test(text);
-  const isClinic = /\b(clinic|dental|doctor|therapy|salon|spa|beauty|barber|fitness|gym)\b/.test(text);
-  const isTrade = /\b(plumb|roof|electric|clean|repair|construct|hvac|auto|garage|landscap)\b/.test(text);
-
-  const suggestedPages =
-    params.customPages && params.customPages.length > 0
-      ? params.customPages
-      : isFood
-        ? ['Home', 'Menu', 'About', 'Gallery', 'Reservations', 'Contact']
-        : isClinic
-          ? ['Home', 'Services', 'Team', 'Pricing', 'Testimonials', 'Contact']
-          : isTrade
-            ? ['Home', 'Services', 'Portfolio', 'Free Quote', 'FAQ', 'Contact']
-            : ['Home', 'Services', 'About', 'Portfolio', 'FAQ', 'Contact'];
-
-  const missingPublicFields: BuilderClarificationResult['missingPublicFields'] = [];
-  if (!lead.phone) {
-    missingPublicFields.push({
-      key: 'whatsapp',
-      label: 'WhatsApp Number (for direct chat / inquiry buttons)',
-      placeholder: '+1 555 234 5678',
-      reason: 'Used directly in public wa.me/ links so visitors can message the business cleanly.',
-      inputType: 'tel',
-    });
-    missingPublicFields.push({
-      key: 'phone',
-      label: 'Public Business Phone',
-      placeholder: '+1 555 234 5678',
-      reason: 'Displayed in header/contact tel: links.',
-      inputType: 'tel',
-    });
-  }
-  if (!lead.email) {
-    missingPublicFields.push({
-      key: 'email',
-      label: 'Public Contact Email',
-      placeholder: 'hello@business.com',
-      reason: 'Displayed on the Contact page and mailto links (not an API secret).',
-      inputType: 'email',
-    });
-  }
-  if (!lead.address) {
-    missingPublicFields.push({
-      key: 'address',
-      label: 'Business Street Address / Service Area',
-      placeholder: '124 Market St, Suite 4',
-      reason: 'Shown in the Visit Us & Google Maps directions card.',
-      inputType: 'text',
-    });
-  }
-  missingPublicFields.push({
-    key: 'hours',
-    label: 'Opening Hours',
-    placeholder: 'Mon–Sat 9:00 AM – 6:00 PM',
-    reason: 'Displayed in the Hours & Availability card.',
-    inputType: 'text',
-    suggestedValue: lead.openingHours || 'Mon–Sat 09:00 – 18:00',
-  });
-
-  const selected = new Set(params.backendIntegrations || []);
-  const integrationChoices: BuilderClarificationResult['integrationChoices'] = [];
-
-  if (selected.has('contact_webhook') || selected.has('resend_email') || selected.has('whatsapp_orders')) {
-    integrationChoices.push({
-      integrationId: 'contact_delivery',
-      label: 'How should contact / inquiry forms deliver messages?',
-      reason: 'Forms support instant email delivery, pre-filled WhatsApp handoff, or webhook forwarding.',
-      options: [
-        {
-          id: 'whatsapp_prefill',
-          label: 'WhatsApp Pre-Filled Handoff',
-          description: 'Opens customer message cleanly in WhatsApp with form details pre-filled (no server secret required).',
-        },
-        {
-          id: 'resend_email',
-          label: 'Resend Email API (/api/submit)',
-          description: 'Posts form JSON to your deployed serverless API and emails the owner.',
-        },
-        {
-          id: 'webhook_json',
-          label: 'Webhook / Zapier / Make (/api/submit)',
-          description: 'Sends form submissions to your webhook automation endpoint.',
-        },
-      ],
-      recommendedOptionId: selected.has('whatsapp_orders') && !selected.has('resend_email') ? 'whatsapp_prefill' : 'resend_email',
-    });
-  }
-
-  if (selected.has('booking_cal')) {
-    integrationChoices.push({
-      integrationId: 'booking_flow',
-      label: 'Which booking experience should we wire?',
-      reason: 'Choose between a native date/time picker, WhatsApp booking handoff, or an external booking link.',
-      options: [
-        {
-          id: 'onsite_slots',
-          label: 'Interactive On-Site Slot Picker (/api/bookings)',
-          description: 'Visitors pick date, time, and service right inside the page.',
-        },
-        {
-          id: 'whatsapp_booking',
-          label: 'Instant WhatsApp Appointment Request',
-          description: 'Captures preferred date/time and opens a pre-filled WhatsApp booking chat.',
-        },
-        {
-          id: 'external_calendly',
-          label: 'External Booking URL (Calendly / Cal.com)',
-          description: 'Links booking CTAs directly to your public scheduling link.',
-        },
-      ],
-      recommendedOptionId: 'onsite_slots',
-    });
-  }
-
-  if (selected.has('stripe_checkout')) {
-    integrationChoices.push({
-      integrationId: 'payment_mode',
-      label: 'How should customers pay or leave deposits?',
-      reason: 'Payments can trigger a Stripe Checkout API session or send an invoice request.',
-      options: [
-        {
-          id: 'stripe_session',
-          label: 'Stripe Checkout Session (/api/checkout)',
-          description: 'Full serverless Stripe Checkout handoff for deposits or fixed packages.',
-        },
-        {
-          id: 'invoice_request',
-          label: 'Custom Invoice Request Form',
-          description: 'Collects package selections and prepares a custom quote/invoice request.',
-        },
-      ],
-      recommendedOptionId: 'stripe_session',
-    });
-  }
-
-  const unselectedSuggestions: BuilderClarificationResult['unselectedSuggestions'] = [];
-  if (!selected.has('booking_cal') && (isClinic || isFood || /\b(book|appoint|reserv|schedul)\b/.test(text))) {
-    unselectedSuggestions.push({
-      id: 'booking_cal',
-      label: 'Appointment & Booking API',
-      type: 'backend',
-      reason: 'Detected booking/reservation intent — ask before adding a backend slot booking handler.',
-    });
-  }
-  if (!selected.has('whatsapp_orders')) {
-    unselectedSuggestions.push({
-      id: 'whatsapp_orders',
-      label: 'WhatsApp Quick Chat & Order Links',
-      type: 'backend',
-      reason: 'Optional direct WhatsApp ordering & inquiry buttons (requires user approval).',
-    });
-  }
-  if (!selected.has('contact_webhook')) {
-    unselectedSuggestions.push({
-      id: 'contact_webhook',
-      label: 'Contact & Quote Server Endpoint (/api/submit)',
-      type: 'backend',
-      reason: 'Not selected yet — enable only if you want server-side form notifications.',
-    });
-  }
-
-  return {
-    researchSummary: `Prepared tailored ${isFood ? 'hospitality' : isClinic ? 'wellness & clinic' : isTrade ? 'local service' : 'business'} blueprint for "${params.name}". No backend integrations will be injected unless explicitly selected by you.`,
-    suggestedPages,
-    suggestedColors: {
-      primary: '#0F172A',
-      accent: '#2563EB',
-      background: '#FFFFFF',
-      text: '#0F172A',
-    },
-    missingPublicFields,
-    integrationChoices,
-    unselectedSuggestions,
-  };
-}
-
 export async function clarifyWebsiteRequirements(params: {
   name: string;
   prompt: string;
@@ -3812,11 +3270,9 @@ export async function clarifyWebsiteRequirements(params: {
   leadData?: Partial<Lead>;
   apiKey?: string;
 }): Promise<BuilderClarificationResult> {
-  const fallback = buildClarifyFallback(params);
-  try {
-    const ai = getClient(params.apiKey);
-    const lead = params.leadData || {};
-    const promptText = `
+  const ai = getClient(params.apiKey);
+  const lead = params.leadData || {};
+  const promptText = `
 Research this business/project online (industry expectations, typical pages, local tone, brand aesthetic) and prepare a pre-build clarification checklist so we NEVER guess or silently add unrequested integrations.
 
 Business / Brand Name: ${params.name}
@@ -3837,15 +3293,16 @@ Rules:
 6. "unselectedSuggestions": propose 2-3 helpful features/backends the user did NOT select yet so they can explicitly opt in before we build (e.g. booking_cal, whatsapp_orders, contact_webhook, stripe_checkout).
 `;
 
-    const response = await generateWithRetryAndFallback(
-      ai,
-      (model) => ({
+  const response = await generateWithRetryAndFallback(
+    ai,
+    (model) => ({
+      model,
+      contents: promptText,
+      config: buildModelConfig(
         model,
-        contents: promptText,
-        config: buildModelConfig(model, {
+        {
           systemInstruction:
             'Senior product architect performing pre-build market research and asking concise clarification questions. Never ask for secret API keys in frontend inputs.',
-          tools: [{ googleSearch: {} }],
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -3924,34 +3381,41 @@ Rules:
               'unselectedSuggestions',
             ],
           },
-        }),
-      }),
-      18000
-    );
+        },
+        ThinkingLevel.LOW
+      ),
+    }),
+    12000
+  );
 
-    const parsed = JSON.parse((response.text ?? '{}').trim()) as Partial<BuilderClarificationResult>;
-    return {
-      researchSummary: parsed.researchSummary || fallback.researchSummary,
-      suggestedPages:
-        Array.isArray(parsed.suggestedPages) && parsed.suggestedPages.length > 0
-          ? parsed.suggestedPages
-          : fallback.suggestedPages,
-      suggestedColors: parsed.suggestedColors?.accent ? parsed.suggestedColors : fallback.suggestedColors,
-      missingPublicFields: Array.isArray(parsed.missingPublicFields)
-        ? parsed.missingPublicFields
-        : fallback.missingPublicFields,
-      integrationChoices:
-        Array.isArray(parsed.integrationChoices) && parsed.integrationChoices.length > 0
-          ? parsed.integrationChoices
-          : fallback.integrationChoices,
-      unselectedSuggestions:
-        Array.isArray(parsed.unselectedSuggestions) && parsed.unselectedSuggestions.length > 0
-          ? parsed.unselectedSuggestions
-          : fallback.unselectedSuggestions,
-    };
-  } catch {
-    return fallback;
+  const parsed = safeParseJson<Partial<BuilderClarificationResult>>(
+    response.text,
+    'Builder requirement check'
+  );
+  if (!parsed.researchSummary || !Array.isArray(parsed.suggestedPages)) {
+    throw new Error('Builder requirement check returned incomplete analysis. Please try again.');
   }
+  return {
+    researchSummary: parsed.researchSummary,
+    suggestedPages: parsed.suggestedPages,
+    suggestedColors: parsed.suggestedColors?.accent
+      ? parsed.suggestedColors
+      : {
+          primary: '#0F172A',
+          accent: '#2563EB',
+          background: '#FFFFFF',
+          text: '#0F172A',
+        },
+    missingPublicFields: Array.isArray(parsed.missingPublicFields)
+      ? parsed.missingPublicFields
+      : [],
+    integrationChoices: Array.isArray(parsed.integrationChoices)
+      ? parsed.integrationChoices
+      : [],
+    unselectedSuggestions: Array.isArray(parsed.unselectedSuggestions)
+      ? parsed.unselectedSuggestions
+      : [],
+  };
 }
 
 export async function generateBackendHostingBlueprint(params: {
@@ -3991,13 +3455,12 @@ export async function generateBackendHostingBlueprint(params: {
     })
     .join('; ');
 
-  try {
-    const ai = getClient(params.apiKey);
-    const res = await generateWithRetryAndFallback(
-      ai,
-      (model) => ({
-        model,
-        contents: `Generate a simplified, crystal-clear, copy-paste-ready Backend & Hosting Setup Blueprint for "${params.name}".
+  const ai = getClient(params.apiKey);
+  const res = await generateWithRetryAndFallback(
+    ai,
+    (model) => ({
+      model,
+      contents: `Generate a simplified, crystal-clear, copy-paste-ready Backend & Hosting Setup Blueprint for "${params.name}".
 Architecture: ${params.pageStructure === 'multipage' ? 'Multi-Page Website' : 'Single Landing Page'}
 ONLY Selected Integrations: ${integrationDescriptions}
 Selected Integration Modes: ${modesNote || 'Standard'}
@@ -4018,7 +3481,9 @@ Provide:
 - schemaCode: optional clean SQLite/Postgres CREATE TABLE statements if selected, else empty string.
 - clientConfigNote: 1 crisp sentence explaining how window.SITE_BACKEND_CONFIG inside index.html automatically connects when deployed externally.
 - quickFaq: 3-4 friendly Q&As addressing common client doubts.`,
-        config: buildModelConfig(model, {
+      config: buildModelConfig(
+        model,
+        {
           systemInstruction:
             'Senior Cloudflare & serverless architect writing beginner-friendly hosting instructions strictly scoped to the user-selected integrations.',
           responseMimeType: 'application/json',
@@ -4080,182 +3545,36 @@ Provide:
             },
             required: ['summary', 'endpoints', 'envVars', 'hostingSteps', 'workerCode'],
           },
-        }),
-      }),
-      18000
-    );
+        },
+        ThinkingLevel.LOW
+      ),
+    }),
+    13000
+  );
 
-    const parsed = JSON.parse((res.text ?? '{}').trim()) as Partial<BackendGuideData>;
-    return {
-      preset: effectiveIntegrations.join(', '),
-      integrations: effectiveIntegrations,
-      summary:
-        parsed.summary ||
-        'Frontend forms connect to serverless API functions on external hosting with graceful fallback confirmation in preview.',
-      endpoints: Array.isArray(parsed.endpoints) ? parsed.endpoints : [],
-      envVars: Array.isArray(parsed.envVars) ? parsed.envVars : [],
-      hostingSteps: Array.isArray(parsed.hostingSteps) ? parsed.hostingSteps : [],
-      workerFilename: parsed.workerFilename || 'functions/api/submit.ts',
-      workerCode: parsed.workerCode || '',
-      schemaFilename: parsed.schemaCode ? parsed.schemaFilename || 'schema.sql' : undefined,
-      schemaCode: parsed.schemaCode || undefined,
-      clientConfigNote:
-        parsed.clientConfigNote ||
-        'In index.html, window.SITE_BACKEND_CONFIG automatically calls same-origin /api routes on your deployed external host.',
-      quickFaq: Array.isArray(parsed.quickFaq)
-        ? parsed.quickFaq
-        : [
-            {
-              q: 'Where do I add my environment variables?',
-              a: 'In Cloudflare Pages, go to Settings -> Environment Variables. On Vercel, go to Project Settings -> Environment Variables.',
-            },
-            {
-              q: 'Can I deploy the ZIP directly to external hosting?',
-              a: 'Yes. Upload the exported ZIP folder to Cloudflare Pages, Vercel, or Netlify — all pages, styles, scripts, and serverless functions in functions/api/ are ready to run.',
-            },
-          ],
-    };
-  } catch {
-    return {
-      preset: effectiveIntegrations.join(', '),
-      integrations: effectiveIntegrations,
-      summary:
-        'Frontend forms post JSON to /api/submit on your live external host with graceful confirmation in preview.',
-      endpoints: [
-        {
-          method: 'POST',
-          path: '/api/submit',
-          purpose: 'Validates lead inquiry or booking submission and forwards to your selected handler.',
-        },
-      ],
-      envVars: effectiveIntegrations.includes('stripe_checkout')
-        ? [
-            {
-              name: 'STRIPE_SECRET_KEY',
-              description: 'Stripe secret key for creating Checkout sessions.',
-              example: 'sk_live_xxxxxxxxx',
-            },
-          ]
-        : effectiveIntegrations.some((i) => i === 'resend_email' || i === 'contact_webhook')
-          ? [
-              {
-                name: 'RESEND_API_KEY',
-                description: 'API key from resend.com to email new inquiries instantly.',
-                example: 're_xxxxxxxxx',
-              },
-              {
-                name: 'LEAD_TO_EMAIL',
-                description: 'Destination email inbox receiving submissions.',
-                example: params.publicBusinessInfo?.email || 'owner@yourbusiness.com',
-              },
-            ]
-          : [
-              {
-                name: 'WEBHOOK_URL',
-                description: 'Webhook endpoint URL for forwarding form submissions.',
-                example: 'https://hooks.example.com/services/...',
-              },
-            ],
-      hostingSteps: [
-        {
-          platform: 'Cloudflare Pages',
-          steps: [
-            'Upload the exported ZIP folder (includes functions/api/submit.ts) to Cloudflare Pages.',
-            'Open Settings -> Environment Variables -> add your required keys.',
-            'Attach your custom domain in Custom Domains for automatic HTTPS.',
-          ],
-        },
-        {
-          platform: 'Vercel / Netlify',
-          steps: [
-            'Deploy the exported folder and place the endpoint handler in /api/submit.ts (Vercel) or /netlify/functions/submit.ts.',
-            'Add environment variables in Project Settings -> Environment Variables.',
-          ],
-        },
-      ],
-      workerFilename: 'functions/api/submit.ts',
-      workerCode: `export async function onRequestPost(context: { request: Request; env: Record<string, string> }) {
-  try {
-    const data = await context.request.json();
-    if (!data?.name && !data?.email && !data?.phone) {
-      return new Response(JSON.stringify({ error: 'Contact details required' }), { status: 400 });
-    }
-    if (context.env.RESEND_API_KEY && context.env.LEAD_TO_EMAIL) {
-      await fetch('https://api.resend.com/emails', {
-        method: 'POST',
-        headers: {
-          Authorization: 'Bearer ' + context.env.RESEND_API_KEY,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          from: 'Website Leads <onboarding@resend.dev>',
-          to: [context.env.LEAD_TO_EMAIL],
-          subject: 'New Inquiry from ' + (data.name || 'Visitor'),
-          text: JSON.stringify(data, null, 2),
-        }),
-      });
-    }
-    if (context.env.WEBHOOK_URL) {
-      await fetch(context.env.WEBHOOK_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data),
-      });
-    }
-    return new Response(JSON.stringify({ ok: true }), {
-      headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
-    });
-  } catch {
-    return new Response(JSON.stringify({ error: 'Invalid request' }), { status: 400 });
+  const parsed = safeParseJson<Partial<BackendGuideData>>(
+    res.text,
+    'Backend hosting blueprint'
+  );
+  if (!parsed.summary || !parsed.workerCode) {
+    throw new Error('Backend hosting blueprint returned incomplete output. Please try again.');
   }
-}`,
-      clientConfigNote:
-        'window.SITE_BACKEND_CONFIG automatically calls /api/submit on your deployed external domain.',
-      quickFaq: [
-        {
-          q: 'Where do I add my environment variables?',
-          a: 'In Cloudflare Pages, open Settings -> Environment Variables -> Add variable.',
-        },
-        {
-          q: 'How do I test forms locally?',
-          a: 'In preview, forms show an instant confirmation message. Once deployed on external hosting with your environment variables, live submissions deliver automatically.',
-        },
-      ],
-    };
-  }
-}
-
-function buildHostingAssistantFallback(params: {
-  question: string;
-  backendGuide?: BackendGuideData;
-  businessName?: string;
-  integrations?: string[];
-}): string {
-  const q = params.question.toLowerCase();
-  const list = params.integrations && params.integrations.length > 0
-    ? params.integrations
-    : params.backendGuide?.integrations || [];
-
-  if (/\b(resend|email|mail)\b/.test(q)) {
-    const usesResend =
-      list.some((i) => i.includes('resend') || i.includes('contact')) ||
-      params.backendGuide?.envVars?.some((v) => v.name.includes('RESEND'));
-    if (usesResend) {
-      return `Yes — your "${params.businessName || 'project'}" backend blueprint is configured to use Resend for form email alerts:\n\n1. Create a free account at resend.com and open API Keys -> Create API Key.\n2. Copy the key and add two Environment Variables in your host (Cloudflare Pages / Vercel): RESEND_API_KEY and LEAD_TO_EMAIL (your destination inbox).\n3. Upload the exported ZIP folder (with functions/api/submit.ts) and redeploy — inquiries will arrive in your inbox automatically.`;
-    }
-    return `You don't strictly need Resend unless you selected email form notifications (you can instead use WhatsApp pre-filled chat links or a webhook). If you do want instant email notifications when customers submit forms on external hosting, create a free key at resend.com and add RESEND_API_KEY + LEAD_TO_EMAIL to your hosting Environment Variables.`;
-  }
-
-  if (/\b(cloudflare|vercel|netlify|deploy|host|zip|upload)\b/.test(q)) {
-    return `Here is how to deploy "${params.businessName || 'this website'}" cleanly on external hosting:\n\n1. Click Download ZIP Bundle in the Builder.\n2. On Cloudflare Pages (free): Create Project -> Upload Assets -> drag in the unzipped folder. Any functions/api/*.ts files run automatically as serverless routes.\n3. Add the listed Environment Variables under Settings -> Environment Variables and hit Redeploy.`;
-  }
-
-  if (/\b(domain|dns|ssl|cname)\b/.test(q)) {
-    return `To connect a custom domain:\n\n1. Open your hosting dashboard (Cloudflare Pages or Vercel) -> Custom Domains -> Add Domain.\n2. Copy the CNAME record shown and paste it into your domain registrar's DNS panel.\n3. SSL/HTTPS activates automatically within a few minutes.`;
-  }
-
-  const envNames = params.backendGuide?.envVars?.map((v) => v.name).join(', ') || 'None required unless email/payment APIs enabled';
-  return `For "${params.businessName || 'this website'}" (${list.length > 0 ? list.join(', ') : 'static frontend'}):\n\n1. Required Environment Variables on your external host: ${envNames}.\n2. Your exported ZIP includes standalone pages plus any serverless worker code in ${params.backendGuide?.workerFilename || 'functions/api/submit.ts'}.\n3. Add your secrets in your host's Settings -> Environment Variables panel (never inside public HTML), then redeploy.`;
+  return {
+    preset: effectiveIntegrations.join(', '),
+    integrations: effectiveIntegrations,
+    summary: parsed.summary,
+    endpoints: Array.isArray(parsed.endpoints) ? parsed.endpoints : [],
+    envVars: Array.isArray(parsed.envVars) ? parsed.envVars : [],
+    hostingSteps: Array.isArray(parsed.hostingSteps) ? parsed.hostingSteps : [],
+    workerFilename: parsed.workerFilename || 'functions/api/submit.ts',
+    workerCode: parsed.workerCode,
+    schemaFilename: parsed.schemaCode ? parsed.schemaFilename || 'schema.sql' : undefined,
+    schemaCode: parsed.schemaCode || undefined,
+    clientConfigNote:
+      parsed.clientConfigNote ||
+      'window.SITE_BACKEND_CONFIG connects same-origin /api routes on your deployed host.',
+    quickFaq: Array.isArray(parsed.quickFaq) ? parsed.quickFaq : [],
+  };
 }
 
 export async function askBackendHostingAssistant(params: {
@@ -4267,9 +3586,8 @@ export async function askBackendHostingAssistant(params: {
   history?: Array<{ role: 'user' | 'assistant'; text: string }>;
   apiKey?: string;
 }): Promise<string> {
-  try {
-    const ai = getClient(params.apiKey);
-    const prompt = `You are a friendly, patient, expert full-stack developer helping a non-technical user or agency owner set up and connect their website backend and hosting.
+  const ai = getClient(params.apiKey);
+  const prompt = `You are a friendly, patient, expert full-stack developer helping a non-technical user or agency owner set up and connect their website backend and hosting.
 Explain things simply in plain English, step-by-step, with zero unnecessary jargon.
 
 Project / Business: ${params.businessName || 'Client Website'}
@@ -4288,35 +3606,27 @@ Instructions:
 3. If asking about Cloudflare, Vercel, Netlify, or custom domains, give copy-pasteable instructions.
 4. Keep the tone encouraging, clear, and beginner-friendly.`;
 
-    const res = await generateWithRetryAndFallback(
-      ai,
-      (model) => ({
+  const res = await generateWithRetryAndFallback(
+    ai,
+    (model) => ({
+      model,
+      contents: prompt,
+      config: buildModelConfig(
         model,
-        contents: prompt,
-        config: buildModelConfig(model, {
+        {
           systemInstruction:
             'You are a warm, crystal-clear senior developer helping users connect Cloudflare, Vercel, Stripe, Resend, and APIs with zero headaches.',
-        }),
-      }),
-      22000
-    );
-    return (
-      (res.text ?? '').trim() ||
-      buildHostingAssistantFallback({
-        question: params.question,
-        backendGuide: params.backendGuide,
-        businessName: params.businessName,
-        integrations: params.integrations,
-      })
-    );
-  } catch {
-    return buildHostingAssistantFallback({
-      question: params.question,
-      backendGuide: params.backendGuide,
-      businessName: params.businessName,
-      integrations: params.integrations,
-    });
+        },
+        ThinkingLevel.LOW
+      ),
+    }),
+    12000
+  );
+  const answer = (res.text ?? '').trim();
+  if (!answer) {
+    throw new Error('Hosting assistant returned an empty reply. Please try again.');
   }
+  return answer;
 }
 
 async function generateSingleStudioArchitecture(params: {
@@ -4532,12 +3842,16 @@ STRICT DESIGN & ENGINEERING RULES (480–820 lines sleek, dense HTML/CSS/JS):
     (m) => ({
       model: m,
       contents,
-      config: buildModelConfig(m, {
-        systemInstruction:
-          'You are an award-winning creative director and senior frontend engineer. Craft visually extraordinary, richly detailed, multi-page responsive websites strictly faithful to the user prompt, colors, public info, pages, and selected integrations. Output ONLY raw HTML starting with <!DOCTYPE html>.',
-      }),
+      config: buildModelConfig(
+        m,
+        {
+          systemInstruction:
+            'You are an award-winning creative director and senior frontend engineer. Craft visually extraordinary, richly detailed, multi-page responsive websites strictly faithful to the user prompt, colors, public info, pages, and selected integrations. Output ONLY raw HTML starting with <!DOCTYPE html>.',
+        },
+        ThinkingLevel.LOW
+      ),
     }),
-    48000,
+    22000,
     params.model
   );
 
@@ -4609,7 +3923,7 @@ export async function generateStudioWebsite(params: {
         .join('\n')
     : '';
 
-  const withQuickCap = <T,>(p: Promise<T>, fallback: T, ms = 4500): Promise<T> =>
+  const withQuickCap = <T,>(p: Promise<T>, fallback: T, ms = 2200): Promise<T> =>
     Promise.race([
       p.catch(() => fallback),
       new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
@@ -4626,25 +3940,24 @@ export async function generateStudioWebsite(params: {
     apiKey: params.apiKey,
   });
 
+  const hasInspiration = Array.isArray(params.inspirationUrls) && params.inspirationUrls.length > 0;
+  const hasWebsiteToFetch = Boolean(lead?.website);
+
   const [inspirationRes, researchRes] = await Promise.all([
-    withQuickCap(analyzeInspirationUrls(params.inspirationUrls), {
-      summary: '',
-      navPatterns: [],
-      headings: [],
-      sources: [],
-    }),
-    withQuickCap(
-      researchBusinessOnline({
-        name: params.name,
-        category: lead?.category || params.prompt.slice(0, 80),
-        city: lead?.city || '',
-        website: lead?.website,
-        customPrompt: params.prompt,
-        skipGeminiGrounding: true,
-        apiKey: params.apiKey,
-      }),
-      { summary: '', highlights: [], sources: [] }
-    ),
+    hasInspiration
+      ? withQuickCap(analyzeInspirationUrls(params.inspirationUrls), {
+          summary: '',
+          navPatterns: [],
+          headings: [],
+          sources: [],
+        })
+      : Promise.resolve({ summary: '', navPatterns: [], headings: [], sources: [] }),
+    hasWebsiteToFetch
+      ? withQuickCap(
+          fetchPublicWebsiteFacts(lead?.website),
+          { summary: '', highlights: [], sources: [] }
+        )
+      : Promise.resolve({ summary: '', highlights: [], sources: [] }),
   ]);
 
   const namedImages = normalizeNamedBuilderImages(
@@ -4826,12 +4139,16 @@ RULES:
     (model) => ({
       model,
       contents,
-      config: buildModelConfig(model, {
-        systemInstruction:
-          'Senior web developer applying surgical, complete live edits to an HTML5/CSS/JS site. Return ONLY the <!-- EDIT_SUMMARY: ... --> comment followed by raw HTML.',
-      }),
+      config: buildModelConfig(
+        model,
+        {
+          systemInstruction:
+            'Senior web developer applying surgical, complete live edits to an HTML5/CSS/JS site. Return ONLY the <!-- EDIT_SUMMARY: ... --> comment followed by raw HTML.',
+        },
+        ThinkingLevel.LOW
+      ),
     }),
-    46000
+    20000
   );
 
   const rawText = stripHtmlCodeFences(res.text ?? '');
@@ -4904,15 +4221,15 @@ You are helping ${myName} (${agency}) build an airtight, transparent client quot
 Client Business: ${params.businessName || 'Local Business'} (${params.businessType || 'local service'})${params.city ? ` in ${params.city}` : ''}
 ${params.leadContext ? `CRM Lead Snapshot:\n${params.leadContext}\n` : ''}Requested Currency: ${currency}
 Vocabulary / Tone Level: ${vocabLevel} (Ensure explanations, line items, and pitches match this tone level so the client finds it extremely easy to understand and digest).
-Developer's Target / Anchor Price: ${targetPrice ? `${targetPrice} (Strictly anchor around or justify this exact price point)` : 'Recommend fair market pricing for this business based on internet search grounding'}
+Developer's Target / Anchor Price: ${targetPrice ? `${targetPrice} (Strictly anchor around or justify this exact price point)` : 'Recommend fair market pricing for this business and local market tier'}
 Requested Scope & Custom Deliverables: ${scopeList}
 ${historyTranscript}
 User's Current Request / Client Objection / Scenario:
 "${(params.clientMessage || '').trim() || 'Build an itemized quote and persuasive value breakdown explaining why the website costs this much and how it pays for itself.'}"
 
 Instructions:
-1. Search the web/maps/social media for "${params.businessName || ''} ${params.city || ''} ${params.businessType || ''}" to evaluate their market position (local vs national, budget vs luxury/expensive).
-2. Populate "marketResearchSummary" (1-2 sentences on what online/map/social presence reveals) and "recommendedPricingRange" (e.g. "${currency}800 – ${currency}1,500").
+1. Evaluate "${params.businessName || ''} ${params.city || ''} ${params.businessType || ''}" and their market position (local vs national, budget vs premium) from the context and industry benchmarks.
+2. Populate "marketResearchSummary" (1-2 sentences on their positioning and digital growth opportunity) and "recommendedPricingRange" (e.g. "${currency}800 – ${currency}1,500").
 3. Populate "expenseBreakdown": A detailed itemized expense table of website production costs (e.g., Domain Registration & DNS, Secure Hosting & SSL, Custom UI/UX Design & Development, Local SEO Optimization, Ongoing Maintenance & Security) with categories, amounts in ${currency}, and notes so the client knows their money was used well.
 4. Calculate itemized quote deliverables ("lineItems": 4-6 clear deliverables with scope + price in ${currency}, plus "recommendedTotal", "paymentTerms" e.g. 50% deposit / 50% launch, and "deliveryTimeline").
 5. Write "whyItCostsThisMuch": 4-5 clear, convincing arguments matched to vocabulary level "${vocabLevel}".
@@ -4932,91 +4249,97 @@ Instructions:
     (model) => ({
       model,
       contents,
-      config: buildModelConfig(model, {
-        systemInstruction:
-          'Senior web agency pricing strategist and consultative closer. Make complex web engineering value crystal-clear, honest, ROI-driven, and persuasive for small-business owners.',
-        tools: [{ googleSearch: {} }],
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            chatTitle: { type: Type.STRING },
-            projectSummary: { type: Type.STRING },
-            currency: { type: Type.STRING },
-            recommendedTotal: { type: Type.STRING },
-            paymentTerms: { type: Type.STRING },
-            deliveryTimeline: { type: Type.STRING },
-            vocabularyLevel: { type: Type.STRING },
-            marketResearchSummary: { type: Type.STRING },
-            recommendedPricingRange: { type: Type.STRING },
-            expenseBreakdown: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  expense: { type: Type.STRING },
-                  category: { type: Type.STRING },
-                  amount: { type: Type.STRING },
-                  note: { type: Type.STRING },
+      config: buildModelConfig(
+        model,
+        {
+          systemInstruction:
+            'Senior web agency pricing strategist and consultative closer. Make complex web engineering value crystal-clear, honest, ROI-driven, and persuasive for small-business owners.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              chatTitle: { type: Type.STRING },
+              projectSummary: { type: Type.STRING },
+              currency: { type: Type.STRING },
+              recommendedTotal: { type: Type.STRING },
+              paymentTerms: { type: Type.STRING },
+              deliveryTimeline: { type: Type.STRING },
+              vocabularyLevel: { type: Type.STRING },
+              marketResearchSummary: { type: Type.STRING },
+              recommendedPricingRange: { type: Type.STRING },
+              expenseBreakdown: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    expense: { type: Type.STRING },
+                    category: { type: Type.STRING },
+                    amount: { type: Type.STRING },
+                    note: { type: Type.STRING },
+                  },
+                  required: ['expense', 'category', 'amount', 'note'],
                 },
-                required: ['expense', 'category', 'amount', 'note'],
+              },
+              lineItems: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    item: { type: Type.STRING },
+                    scope: { type: Type.STRING },
+                    investment: { type: Type.STRING },
+                  },
+                  required: ['item', 'scope', 'investment'],
+                },
+              },
+              whyItCostsThisMuch: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              roiMath: { type: Type.STRING },
+              whatsappPitch: { type: Type.STRING },
+              emailPitch: { type: Type.STRING },
+              objectionHandlers: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    objection: { type: Type.STRING },
+                    convincingResponse: { type: Type.STRING },
+                  },
+                  required: ['objection', 'convincingResponse'],
+                },
               },
             },
-            lineItems: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  item: { type: Type.STRING },
-                  scope: { type: Type.STRING },
-                  investment: { type: Type.STRING },
-                },
-                required: ['item', 'scope', 'investment'],
-              },
-            },
-            whyItCostsThisMuch: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-            },
-            roiMath: { type: Type.STRING },
-            whatsappPitch: { type: Type.STRING },
-            emailPitch: { type: Type.STRING },
-            objectionHandlers: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  objection: { type: Type.STRING },
-                  convincingResponse: { type: Type.STRING },
-                },
-                required: ['objection', 'convincingResponse'],
-              },
-            },
+            required: [
+              'chatTitle',
+              'projectSummary',
+              'currency',
+              'recommendedTotal',
+              'paymentTerms',
+              'deliveryTimeline',
+              'marketResearchSummary',
+              'recommendedPricingRange',
+              'expenseBreakdown',
+              'lineItems',
+              'whyItCostsThisMuch',
+              'roiMath',
+              'whatsappPitch',
+              'emailPitch',
+              'objectionHandlers',
+            ],
           },
-          required: [
-            'chatTitle',
-            'projectSummary',
-            'currency',
-            'recommendedTotal',
-            'paymentTerms',
-            'deliveryTimeline',
-            'marketResearchSummary',
-            'recommendedPricingRange',
-            'expenseBreakdown',
-            'lineItems',
-            'whyItCostsThisMuch',
-            'roiMath',
-            'whatsappPitch',
-            'emailPitch',
-            'objectionHandlers',
-          ],
         },
-      }),
+        ThinkingLevel.LOW
+      ),
     }),
-    26000
+    15000
   );
 
-  const parsed = JSON.parse((response.text ?? '{}').trim()) as QuoteProposalStructured;
+  const parsed = safeParseJson<QuoteProposalStructured>(
+    response.text,
+    'Quote and value coach'
+  );
   return {
     chatTitle: parsed.chatTitle || `${params.businessName || 'Client'} Quote`,
     projectSummary: parsed.projectSummary || 'Custom Conversion Website Proposal',
@@ -5085,34 +4408,42 @@ Return strict JSON:
 - threats: 3 market/competitive risks facing this business
 `;
 
-  const response = await generateWithRetryAndFallback(ai, (model) => ({
-    model,
-    contents: prompt,
-    config: buildModelConfig(model, {
-      systemInstruction:
-        'Digital agency analyst writing concise, factual SWOT insights purely from observed business records.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          headline: { type: Type.STRING },
-          strengths: { type: Type.ARRAY, items: { type: Type.STRING } },
-          weaknesses: { type: Type.ARRAY, items: { type: Type.STRING } },
-          opportunities: { type: Type.ARRAY, items: { type: Type.STRING } },
-          threats: { type: Type.ARRAY, items: { type: Type.STRING } },
+  const response = await generateWithRetryAndFallback(
+    ai,
+    (model) => ({
+      model,
+      contents: prompt,
+      config: buildModelConfig(
+        model,
+        {
+          systemInstruction:
+            'Digital agency analyst writing concise, factual SWOT insights purely from observed business records.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              headline: { type: Type.STRING },
+              strengths: { type: Type.ARRAY, items: { type: Type.STRING } },
+              weaknesses: { type: Type.ARRAY, items: { type: Type.STRING } },
+              opportunities: { type: Type.ARRAY, items: { type: Type.STRING } },
+              threats: { type: Type.ARRAY, items: { type: Type.STRING } },
+            },
+            required: ['headline', 'strengths', 'weaknesses', 'opportunities', 'threats'],
+          },
         },
-        required: ['headline', 'strengths', 'weaknesses', 'opportunities', 'threats'],
-      },
+        ThinkingLevel.LOW
+      ),
     }),
-  }));
+    10000
+  );
 
-  const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+  const parsed = safeParseJson<{
     headline?: string;
     strengths?: string[];
     weaknesses?: string[];
     opportunities?: string[];
     threats?: string[];
-  };
+  }>(response.text, 'Lead SWOT analysis');
 
   return {
     headline: parsed.headline || `SWOT overview for ${lead.name || 'business'}`,

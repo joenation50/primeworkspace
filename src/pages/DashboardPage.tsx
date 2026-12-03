@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  Activity,
   ArrowRight,
   CalendarClock,
   Check,
@@ -7,11 +8,14 @@ import {
   ExternalLink,
   Globe,
   MessageCircle,
+  Receipt,
+  Repeat,
   Search,
   Send,
   Sparkles,
   Wand2,
 } from 'lucide-react';
+import { formatCurrencyAmount, normalizeCurrencyCode } from '../lib/billing';
 import { db, useDexieQuery } from '../lib/db';
 import {
   buildWhatsAppHref,
@@ -59,6 +63,9 @@ function AdminDashboardContent({ onNavigate }: DashboardPageProps) {
     () => db.sequences.where('status').equals('pending').toArray(),
     []
   );
+  const { data: invoices = [] } = useDexieQuery(() => db.invoices.toArray(), []);
+  const { data: retainers = [] } = useDexieQuery(() => db.retainers.toArray(), []);
+  const { data: monitoredSites = [] } = useDexieQuery(() => db.monitoredSites.toArray(), []);
 
   const [copiedSlug, setCopiedSlug] = useState<string | null>(null);
 
@@ -179,6 +186,92 @@ function AdminDashboardContent({ onNavigate }: DashboardPageProps) {
             </div>
           </button>
         ))}
+      </section>
+
+      {/* Agency Billing & Site Care Strip */}
+      <section aria-label="Agency Revenue and Site Health" className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+        {(() => {
+          const paidByCur: Record<string, number> = {};
+          const mrrByCur: Record<string, number> = {};
+          for (const inv of invoices) {
+            const c = normalizeCurrencyCode(inv.currency);
+            if (inv.status === 'paid') paidByCur[c] = (paidByCur[c] || 0) + inv.total;
+            else if (inv.status === 'deposit_paid') paidByCur[c] = (paidByCur[c] || 0) + (inv.depositAmount || 0);
+          }
+          for (const ret of retainers) {
+            if (ret.status === 'active') {
+              const c = normalizeCurrencyCode(ret.currency);
+              mrrByCur[c] = (mrrByCur[c] || 0) + ret.monthlyAmount;
+            }
+          }
+          const fmt = (b: Record<string, number>) => {
+            const entries = Object.entries(b).filter(([, v]) => v > 0);
+            return entries.length ? entries.map(([c, v]) => formatCurrencyAmount(v, c)).join(' · ') : '$0';
+          };
+          const onlineCount = monitoredSites.filter((s) => s.status === 'up').length;
+          const alertCount = monitoredSites.filter((s) => s.status === 'down' || s.status === 'degraded').length;
+
+          return (
+            <>
+              <button
+                type="button"
+                onClick={() => onNavigate('/billing')}
+                className="text-left p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-blue-400 transition-colors cursor-pointer flex items-center justify-between gap-3"
+              >
+                <div>
+                  <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Collected Invoices
+                  </div>
+                  <div className="mt-1 font-display text-xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+                    {fmt(paidByCur)}
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                    {invoices.length} invoice{invoices.length === 1 ? '' : 's'} tracked
+                  </div>
+                </div>
+                <Receipt className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onNavigate('/billing')}
+                className="text-left p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-blue-400 transition-colors cursor-pointer flex items-center justify-between gap-3"
+              >
+                <div>
+                  <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Monthly Care Retainers
+                  </div>
+                  <div className="mt-1 font-display text-xl font-bold tabular-nums text-blue-600 dark:text-blue-400">
+                    {fmt(mrrByCur)}
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                    {retainers.filter((r) => r.status === 'active').length} active plans
+                  </div>
+                </div>
+                <Repeat className="w-5 h-5 text-blue-600 dark:text-blue-400 shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onNavigate('/site-care')}
+                className="text-left p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-blue-400 transition-colors cursor-pointer flex items-center justify-between gap-3"
+              >
+                <div>
+                  <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Site Care &amp; Uptime
+                  </div>
+                  <div className="mt-1 font-display text-xl font-bold tabular-nums text-slate-900 dark:text-white">
+                    {onlineCount} / {monitoredSites.length} Online
+                  </div>
+                  <div className={`text-[11px] mt-0.5 tabular-nums ${alertCount > 0 ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-slate-500'}`}>
+                    {alertCount > 0 ? `${alertCount} site issue(s) flagged` : `${dueSequenceItems.length} queue follow-ups due`}
+                  </div>
+                </div>
+                <Activity className="w-5 h-5 text-blue-600 dark:text-blue-400 shrink-0" />
+              </button>
+            </>
+          );
+        })()}
       </section>
 
       {/* Empty Onboarding State if no leads */}

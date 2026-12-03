@@ -5,5 +5,5 @@ pages_build_output_dir = "dist"
 
 [[kv_namespaces]]
 binding = "DEMOS"
-id = "53528c09decf46fda60a8fa5ce8beb03"
-preview_id = "53528c09decf46fda60a8fa5ce8beb03"
+id = "<your-kv-namespace-id>"
+preview_id = "<your-preview-kv-id>"

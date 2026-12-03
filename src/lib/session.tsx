@@ -34,19 +34,75 @@ export function setInMemoryAuthToken(token: string | null): void {
   inMemoryToken = token;
 }
 
+export interface ApiFetchInit extends RequestInit {
+  timeoutMs?: number;
+}
+
+function getDefaultTimeoutMs(input: RequestInfo | URL): number {
+  const urlStr = typeof input === 'string' ? input : input.toString();
+  if (
+    urlStr.includes('/api/builder/generate') ||
+    urlStr.includes('/api/builder/edit') ||
+    urlStr.includes('/api/demo/generate') ||
+    urlStr.includes('/api/leads/search')
+  ) {
+    return 75000;
+  }
+  if (urlStr.startsWith('/api/auth/')) {
+    return 20000;
+  }
+  return 45000;
+}
+
 export async function apiFetch(
   input: RequestInfo | URL,
-  init: RequestInit = {}
+  init: ApiFetchInit = {}
 ): Promise<Response> {
-  const headers = new Headers(init.headers || {});
+  const { timeoutMs, signal: callerSignal, ...restInit } = init;
+  const headers = new Headers(restInit.headers || {});
   if (inMemoryToken && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${inMemoryToken}`);
   }
-  const response = await fetch(input, {
-    ...init,
-    headers,
-    credentials: 'include',
-  });
+
+  const effectiveTimeout = timeoutMs ?? getDefaultTimeoutMs(input);
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort();
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, effectiveTimeout);
+
+  let response: Response;
+  try {
+    response = await fetch(input, {
+      ...restInit,
+      headers,
+      credentials: 'include',
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(
+        'Request timed out before the server finished responding. Please tap retry (if on Cloudflare, confirm GEMINI_API_KEY is set in Variables & Secrets).'
+      );
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (callerSignal) {
+      callerSignal.removeEventListener('abort', onCallerAbort);
+    }
+  }
 
   if (response.status === 401) {
     const urlStr = typeof input === 'string' ? input : input.toString();

@@ -7,6 +7,7 @@ import {
   saveUserSettings,
 } from './lib/db';
 import { AuthProvider, useAuth } from './lib/session';
+import { BillingPage } from './pages/BillingPage';
 import { ColdDmPage } from './pages/ColdDmPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { DemosPage } from './pages/DemosPage';
@@ -18,6 +19,7 @@ import { QuoteBuilderPage } from './pages/QuoteBuilderPage';
 import { ReplyCoachPage } from './pages/ReplyCoachPage';
 import { SearchPage } from './pages/SearchPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { SiteCarePage } from './pages/SiteCarePage';
 import { WebsiteBuilderPage } from './pages/WebsiteBuilderPage';
 
 function AuthenticatedApp() {
@@ -56,12 +58,15 @@ function AuthenticatedApp() {
 
   const isAdmin = user?.role === 'admin';
 
-  // Enforce RBAC route guard: Marketers cannot stay on /builder or /demos
+  // Enforce RBAC route guard: Marketers cannot stay on /builder, /demos, /billing, or /site-care
   useEffect(() => {
     if (
       authenticated &&
       !isAdmin &&
-      (currentPath.startsWith('/builder') || currentPath.startsWith('/demos'))
+      (currentPath.startsWith('/builder') ||
+        currentPath.startsWith('/demos') ||
+        currentPath.startsWith('/billing') ||
+        currentPath.startsWith('/site-care'))
     ) {
       navigate('/');
     }
@@ -89,7 +94,7 @@ function AuthenticatedApp() {
     return <LoginPage />;
   }
 
-  const leadDetailMatch = currentPath.match(/^\/leads\/(\d+)$/);
+  const leadDetailMatch = currentPath.match(/^\/leads\/(\d+)(?:\?|$)/);
 
   const renderPage = () => {
     if (leadDetailMatch) {
@@ -124,6 +129,12 @@ function AuthenticatedApp() {
     }
     if (currentPath.startsWith('/quote')) {
       return <QuoteBuilderPage onNavigate={navigate} />;
+    }
+    if (isAdmin && currentPath.startsWith('/billing')) {
+      return <BillingPage onNavigate={navigate} />;
+    }
+    if (isAdmin && currentPath.startsWith('/site-care')) {
+      return <SiteCarePage onNavigate={navigate} />;
     }
     if (currentPath.startsWith('/settings')) {
       return <SettingsPage theme={theme} onSetTheme={handleSetTheme} onNavigate={navigate} />;

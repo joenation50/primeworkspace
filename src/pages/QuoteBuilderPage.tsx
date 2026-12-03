@@ -11,6 +11,7 @@ import {
   MessageCircle,
   Paperclip,
   Plus,
+  Receipt,
   Send,
   ShieldCheck,
   Sparkles,
@@ -18,9 +19,14 @@ import {
   TrendingUp,
   X,
 } from 'lucide-react';
+import {
+  DRAFT_INVOICE_STORAGE_KEY,
+  normalizeCurrencyCode,
+  parseNumericCurrency,
+} from '../lib/billing';
 import { db, getUserSettings, useDexieQuery } from '../lib/db';
 import { buildWhatsAppHref, formatShortDate } from '../lib/format';
-import { apiFetch } from '../lib/session';
+import { apiFetch, useAuth } from '../lib/session';
 import type {
   CoachAttachment,
   Lead,
@@ -148,6 +154,8 @@ interface QuoteBuilderPageProps {
 }
 
 export function QuoteBuilderPage({ onNavigate }: QuoteBuilderPageProps) {
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'admin';
   const { data: leads = [] } = useDexieQuery(
     () => db.leads.orderBy('createdAt').reverse().toArray(),
     []
@@ -880,13 +888,60 @@ export function QuoteBuilderPage({ onNavigate }: QuoteBuilderPageProps) {
                           <strong className="text-slate-800 dark:text-slate-200">{q.paymentTerms}</strong>
                         </div>
                       </div>
-                      <div className="text-right">
-                        <div className="text-[11px] uppercase tracking-wider font-semibold text-slate-500">
-                          Recommended Quote
+                      <div className="text-right space-y-2">
+                        <div>
+                          <div className="text-[11px] uppercase tracking-wider font-semibold text-slate-500">
+                            Recommended Quote
+                          </div>
+                          <div className="font-display text-2xl font-bold text-blue-600 dark:text-blue-400 tabular-nums">
+                            {q.recommendedTotal}
+                          </div>
                         </div>
-                        <div className="font-display text-2xl font-bold text-blue-600 dark:text-blue-400 tabular-nums">
-                          {q.recommendedTotal}
-                        </div>
+                        {isAdmin && onNavigate && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const parsedItems = (q.lineItems || []).map((li) => ({
+                                item: li.item,
+                                scope: li.scope,
+                                amount: parseNumericCurrency(li.investment),
+                              }));
+                              const itemSum = parsedItems.reduce((s, x) => s + x.amount, 0);
+                              const fallbackTotal = parseNumericCurrency(q.recommendedTotal);
+                              const lineItems =
+                                parsedItems.length > 0 && itemSum > 0
+                                  ? parsedItems
+                                  : [
+                                      {
+                                        item: q.projectSummary || 'Website Design & Launch Package',
+                                        scope: q.deliveryTimeline || '',
+                                        amount: fallbackTotal || 1200,
+                                      },
+                                    ];
+                              try {
+                                sessionStorage.setItem(
+                                  DRAFT_INVOICE_STORAGE_KEY,
+                                  JSON.stringify({
+                                    leadId: resolvedLead?.id ?? null,
+                                    clientName: resolvedLead?.name || businessName.trim() || 'Client',
+                                    clientEmail: resolvedLead?.email || '',
+                                    currency: normalizeCurrencyCode(q.currency || currency),
+                                    paymentTerms: q.paymentTerms,
+                                    notes: q.deliveryTimeline ? `Estimated delivery: ${q.deliveryTimeline}` : '',
+                                    lineItems,
+                                  })
+                                );
+                              } catch {
+                                // ignore storage failure
+                              }
+                              onNavigate('/billing?draft=1');
+                            }}
+                            className="min-h-[34px] px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                          >
+                            <Receipt className="w-3.5 h-3.5" />
+                            <span>Create Invoice</span>
+                          </button>
+                        )}
                       </div>
                     </div>
 

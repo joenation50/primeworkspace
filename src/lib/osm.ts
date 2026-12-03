@@ -837,7 +837,7 @@ async function fetchPhotonPlaces(
   limit = 6
 ): Promise<NominatimResult[]> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
+  const timer = setTimeout(() => controller.abort(), 2600);
   try {
     const cc = countryCode?.trim().toLowerCase();
     const qFull = cc ? `${query.trim()} ${cc.toUpperCase()}` : query.trim();
@@ -887,7 +887,7 @@ async function fetchOpenMeteoPlaces(
   limit = 6
 ): Promise<NominatimResult[]> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4500);
+  const timer = setTimeout(() => controller.abort(), 2400);
   try {
     const cc = countryCode?.trim().toLowerCase();
     const res = await fetch(
@@ -950,16 +950,16 @@ async function fetchNominatimPlaces(
     return cached.results;
   }
 
-  // Run Photon + Open-Meteo + Nominatim fallback safely: try fast Open-Meteo + Photon first, plus Nominatim
+  // Run Nominatim, Open-Meteo, and Photon concurrently under a tight 2.8s ceiling (no serial fallback cascade)
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
+  const timer = setTimeout(() => controller.abort(), 2800);
   try {
     const url =
       `https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&limit=${limit}` +
       `&q=${encodeURIComponent(query.trim())}` +
       (cc ? `&countrycodes=${encodeURIComponent(cc)}` : '');
 
-    const [nomRes, fastGeo] = await Promise.all([
+    const [nomRes, fastGeo, photonGeo] = await Promise.all([
       fetch(url, {
         signal: controller.signal,
         headers: {
@@ -968,6 +968,7 @@ async function fetchNominatimPlaces(
         },
       }).catch(() => null),
       fetchOpenMeteoPlaces(query, cc, limit),
+      fetchPhotonPlaces(query, countryCode, limit),
     ]);
 
     if (nomRes && nomRes.ok) {
@@ -986,27 +987,21 @@ async function fetchNominatimPlaces(
       }
     }
 
-    if (fastGeo.length > 0) {
+    const combined = fastGeo.length > 0 ? fastGeo : photonGeo;
+    if (combined.length > 0) {
       geocodeCache.set(cacheKey, {
-        results: fastGeo,
+        results: combined,
         expiresAt: Date.now() + 15 * 60 * 1000,
       });
-      return fastGeo;
+      return combined;
     }
   } catch {
-    // fallback below
+    // return empty below
   } finally {
     clearTimeout(timer);
   }
 
-  const photonFallback = await fetchPhotonPlaces(query, countryCode, limit);
-  if (photonFallback.length > 0) {
-    geocodeCache.set(cacheKey, {
-      results: photonFallback,
-      expiresAt: Date.now() + 15 * 60 * 1000,
-    });
-  }
-  return photonFallback;
+  return [];
 }
 
 export async function suggestLocations(
@@ -1015,12 +1010,13 @@ export async function suggestLocations(
 ): Promise<LocationSuggestion[]> {
   if (!query || query.trim().length < 2) return [];
   const q = query.trim();
-  const [omRaw, nomRaw] = await Promise.all([
+  const [omRaw, nomOrPhotonRaw] = await Promise.all([
     fetchOpenMeteoPlaces(q, countryCode, 6),
-    q.length >= 4 ? fetchNominatimPlaces(q, countryCode, 6) : Promise.resolve([] as NominatimResult[]),
+    q.length >= 3
+      ? fetchNominatimPlaces(q, countryCode, 6)
+      : fetchPhotonPlaces(q, countryCode, 6),
   ]);
-  const merged = [...omRaw, ...nomRaw];
-  const raw = merged.length > 0 ? merged : await fetchNominatimPlaces(q, countryCode, 6);
+  const raw = [...omRaw, ...nomOrPhotonRaw];
   const seen = new Set<string>();
   const out: LocationSuggestion[] = [];
   for (const r of raw) {
@@ -1054,7 +1050,7 @@ async function fetchNearbyTownsViaPhoton(params: {
   try {
     const res = await fetch(
       `https://photon.komoot.io/api/?q=town&lat=${lat}&lon=${lon}&bbox=${bboxStr}&osm_tag=place&limit=20`,
-      { signal: AbortSignal.timeout(3000) }
+      { signal: AbortSignal.timeout(2000) }
     );
     if (res.ok) {
       const batch = (await res.json()) as { features?: PhotonFeature[] };
@@ -1087,14 +1083,14 @@ async function fetchNearbyTownsViaPhoton(params: {
     // fall through to Nominatim fallback cleanly
   }
 
-  if (suggestions.length < 4) {
+  if (suggestions.length < 3) {
     try {
       const nomUrl =
         `https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&limit=12&bounded=1&viewbox=${nominatimViewbox}&q=${encodeURIComponent(
           '[place=town]'
         )}` + (cc ? `&countrycodes=${encodeURIComponent(cc)}` : '');
       const res = await fetch(nomUrl, {
-        signal: AbortSignal.timeout(3500),
+        signal: AbortSignal.timeout(1900),
         headers: {
           'User-Agent': 'PrimeLeads-PrimeWebDesigns/1.0 (+https://primeleads.app)',
           Accept: 'application/json',
@@ -1172,7 +1168,7 @@ async function runOverpassQuery(
 
   try {
     return await Promise.any(
-      endpoints.slice(0, 3).map((ep) => runOverpassEndpoint(ep, query, 5500))
+      endpoints.slice(0, 3).map((ep) => runOverpassEndpoint(ep, query, 3400))
     );
   } catch {
     return [];
@@ -1226,80 +1222,82 @@ async function fetchPhotonPOIs(params: {
   }
 
   let anyOk = false;
-  const batches: OverpassElement[][] = [];
-  for (const job of jobs) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
-    try {
-      const res = await fetch(job.url, { signal: controller.signal });
-      if (!res.ok) continue;
-      anyOk = true;
-      const data = (await res.json()) as { features?: PhotonFeature[] };
-      const items: OverpassElement[] = [];
+  const batches = await Promise.all(
+    jobs.map(async (job): Promise<OverpassElement[]> => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2100);
+      try {
+        const res = await fetch(job.url, { signal: controller.signal });
+        if (!res.ok) return [];
+        anyOk = true;
+        const data = (await res.json()) as { features?: PhotonFeature[] };
+        const items: OverpassElement[] = [];
 
-      for (const f of data.features || []) {
-        const p = f.properties || {};
-        const coords = f.geometry?.coordinates;
-        if (!coords || coords.length < 2) continue;
+        for (const f of data.features || []) {
+          const p = f.properties || {};
+          const coords = f.geometry?.coordinates;
+          if (!coords || coords.length < 2) continue;
 
-        const osmKey = (p.osm_key || '').toLowerCase();
-        const osmVal = (p.osm_value || '').toLowerCase();
-        if (!BUSINESS_OSM_KEYS.has(osmKey)) continue;
-        if (osmKey === 'amenity' && NON_BIZ_AMENITIES.has(osmVal)) continue;
+          const osmKey = (p.osm_key || '').toLowerCase();
+          const osmVal = (p.osm_value || '').toLowerCase();
+          if (!BUSINESS_OSM_KEYS.has(osmKey)) continue;
+          if (osmKey === 'amenity' && NON_BIZ_AMENITIES.has(osmVal)) continue;
 
-        const itemCc = (p.countrycode || '').toLowerCase();
-        if (cc && itemCc && itemCc !== cc) continue;
+          const itemCc = (p.countrycode || '').toLowerCase();
+          if (cc && itemCc && itemCc !== cc) continue;
 
-        const name = (p.name || '').trim();
-        if (!name || name.length < 2) continue;
+          const name = (p.name || '').trim();
+          if (!name || name.length < 2) continue;
 
-        const pLon = coords[0];
-        const pLat = coords[1];
-        const dist = haversineKm(lat, lon, pLat, pLon);
-        if (dist > maxAllowedKm) continue;
+          const pLon = coords[0];
+          const pLat = coords[1];
+          const dist = haversineKm(lat, lon, pLat, pLon);
+          if (dist > maxAllowedKm) continue;
 
-        if (!allAllMode && !job.isExactTagQuery) {
-          const isMappedTagMatch = mappedTagSet.has(`${osmKey}=${osmVal}`);
-          if (!isMappedTagMatch) {
-            const hay = `${name} ${osmVal} ${osmKey}`.toLowerCase();
-            const matched = terms.some((t) =>
-              t
-                .split(/\s+/)
-                .some((w) => w.length >= 3 && hay.includes(w.toLowerCase()))
-            );
-            if (!matched) continue;
+          if (!allAllMode && !job.isExactTagQuery) {
+            const isMappedTagMatch = mappedTagSet.has(`${osmKey}=${osmVal}`);
+            if (!isMappedTagMatch) {
+              const hay = `${name} ${osmVal} ${osmKey}`.toLowerCase();
+              const matched = terms.some((t) =>
+                t
+                  .split(/\s+/)
+                  .some((w) => w.length >= 3 && hay.includes(w.toLowerCase()))
+              );
+              if (!matched) continue;
+            }
           }
+
+          const tags: Record<string, string> = {
+            name,
+            [osmKey]: osmVal || 'yes',
+          };
+          if (p.street) tags['addr:street'] = p.street;
+          if (p.housenumber) tags['addr:housenumber'] = p.housenumber;
+          if (p.postcode) tags['addr:postcode'] = p.postcode;
+          if (p.city || p.town || p.district) {
+            tags['addr:city'] = p.city || p.town || p.district || '';
+          }
+
+          const elType: 'node' | 'way' | 'relation' =
+            p.osm_type === 'W' ? 'way' : p.osm_type === 'R' ? 'relation' : 'node';
+
+          items.push({
+            id: p.osm_id || Math.floor(Math.random() * 1e9),
+            type: elType,
+            lat: pLat,
+            lon: pLon,
+            tags,
+          });
         }
-
-        const tags: Record<string, string> = {
-          name,
-          [osmKey]: osmVal || 'yes',
-        };
-        if (p.street) tags['addr:street'] = p.street;
-        if (p.housenumber) tags['addr:housenumber'] = p.housenumber;
-        if (p.postcode) tags['addr:postcode'] = p.postcode;
-        if (p.city || p.town || p.district) {
-          tags['addr:city'] = p.city || p.town || p.district || '';
-        }
-
-        const elType: 'node' | 'way' | 'relation' =
-          p.osm_type === 'W' ? 'way' : p.osm_type === 'R' ? 'relation' : 'node';
-
-        items.push({
-          id: p.osm_id || Math.floor(Math.random() * 1e9),
-          type: elType,
-          lat: pLat,
-          lon: pLon,
-          tags,
-        });
+        return items;
+      } catch {
+        // ignore timeout/ECONNREFUSED cleanly
+        return [];
+      } finally {
+        clearTimeout(timer);
       }
-      batches.push(items);
-    } catch {
-      // ignore timeout/ECONNREFUSED cleanly
-    } finally {
-      clearTimeout(timer);
-    }
-  }
+    })
+  );
 
   const deduped = new Map<string, OverpassElement>();
   for (const el of batches.flat()) {
@@ -1416,7 +1414,7 @@ async function fetchNominatimPOIs(params: {
       (cc ? `&countrycodes=${encodeURIComponent(cc)}` : '');
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
+    const timer = setTimeout(() => controller.abort(), 2400);
     try {
       const res = await fetch(url, {
         signal: controller.signal,
@@ -1436,47 +1434,43 @@ async function fetchNominatimPOIs(params: {
     }
   };
 
-  // Run 2 queries concurrently in staggered waves to respect Nominatim rate policy cleanly
+  // Run top 3 highest-signal Nominatim queries in a single parallel wave (no multi-wave waits)
+  const waveStartedAt = Date.now();
   const collected = new Map<string, OverpassElement>();
-  const uniqueQueries = queryStrings.slice(0, 6);
-  for (let i = 0; i < uniqueQueries.length; i += 2) {
-    if (i > 0) {
-      await new Promise((r) => setTimeout(r, 150));
-    }
-    const wave = await Promise.all(
-      uniqueQueries.slice(i, i + 2).map((qStr) => runSingleNominatim(qStr, true))
-    );
-    for (const el of wave.flat()) {
-      const key = `${el.type}/${el.id}`;
-      if (!collected.has(key)) collected.set(key, el);
-    }
+  const uniqueQueries = queryStrings.slice(0, 3);
+  const wave = await Promise.all(
+    uniqueQueries.map((qStr) => runSingleNominatim(qStr, true))
+  );
+  for (const el of wave.flat()) {
+    const key = `${el.type}/${el.id}`;
+    if (!collected.has(key)) collected.set(key, el);
   }
 
-  // Wide-radius quadrant sweep: when radius >= 50km and recall < 18, probe NW/NE/SW/SE quadrants so regional towns appear
-  if (radiusMeters >= 50000 && collected.size < 18 && uniqueQueries[0]) {
-    const midLat = lat;
-    const midLon = lon;
-    const quadrantBoxes = [
-      `${bbox.west},${bbox.north},${midLon},${midLat}`,
-      `${midLon},${bbox.north},${bbox.east},${midLat}`,
-      `${bbox.west},${midLat},${midLon},${bbox.south}`,
-      `${midLon},${midLat},${bbox.east},${bbox.south}`,
-    ];
-    await new Promise((r) => setTimeout(r, 140));
-    const qWave = await Promise.all(
-      quadrantBoxes.map((vb) => runSingleNominatim(uniqueQueries[0], true, vb))
-    );
-    for (const el of qWave.flat()) {
-      const key = `${el.type}/${el.id}`;
-      if (!collected.has(key)) collected.set(key, el);
-    }
-  }
-
-  if (collected.size < 6 && terms.length > 0) {
-    const fallback = await runSingleNominatim(terms[0], false);
-    for (const el of fallback) {
-      const key = `${el.type}/${el.id}`;
-      if (!collected.has(key)) collected.set(key, el);
+  // Only trigger a fast second pass if recall is near zero and time budget remains
+  const elapsedMs = Date.now() - waveStartedAt;
+  if (elapsedMs < 2100) {
+    if (radiusMeters >= 50000 && collected.size < 4 && uniqueQueries[0]) {
+      const midLat = lat;
+      const midLon = lon;
+      const quadrantBoxes = [
+        `${bbox.west},${bbox.north},${midLon},${midLat}`,
+        `${midLon},${bbox.north},${bbox.east},${midLat}`,
+        `${bbox.west},${midLat},${midLon},${bbox.south}`,
+        `${midLon},${midLat},${bbox.east},${bbox.south}`,
+      ];
+      const qWave = await Promise.all(
+        quadrantBoxes.map((vb) => runSingleNominatim(uniqueQueries[0], true, vb))
+      );
+      for (const el of qWave.flat()) {
+        const key = `${el.type}/${el.id}`;
+        if (!collected.has(key)) collected.set(key, el);
+      }
+    } else if (collected.size < 3 && terms.length > 0) {
+      const fallback = await runSingleNominatim(terms[0], false);
+      for (const el of fallback) {
+        const key = `${el.type}/${el.id}`;
+        if (!collected.has(key)) collected.set(key, el);
+      }
     }
   }
 
@@ -1505,39 +1499,30 @@ async function enrichElementsViaNominatimLookup(
   if (needsLookup.length === 0) return elements;
 
   const extraByOsmKey = new Map<string, { extratags: Record<string, string>; addr?: NominatimAddress }>();
-  const batches: OverpassElement[][] = [
-    needsLookup.slice(0, 45),
-    needsLookup.slice(45, 90),
-  ].filter((b) => b.length > 0);
+  const batch = needsLookup.slice(0, 35);
+  const osmIdParam = batch
+    .map((el) => {
+      const prefix = el.type === 'way' ? 'W' : el.type === 'relation' ? 'R' : 'N';
+      return `${prefix}${el.id}`;
+    })
+    .join(',');
 
-  for (let i = 0; i < batches.length; i++) {
-    if (i > 0) {
-      await new Promise((r) => setTimeout(r, 180));
-    }
-    const batch = batches[i];
-    const osmIdParam = batch
-      .map((el) => {
-        const prefix = el.type === 'way' ? 'W' : el.type === 'relation' ? 'R' : 'N';
-        return `${prefix}${el.id}`;
-      })
-      .join(',');
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    try {
-      const res = await fetch(
-        `https://nominatim.openstreetmap.org/lookup?osm_ids=${encodeURIComponent(
-          osmIdParam
-        )}&format=json&extratags=1&addressdetails=1`,
-        {
-          signal: controller.signal,
-          headers: {
-            'User-Agent': 'PrimeLeads-PrimeWebDesigns/1.0 (+https://primeleads.app)',
-            Accept: 'application/json',
-          },
-        }
-      );
-      if (!res.ok) continue;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1800);
+  try {
+    const res = await fetch(
+      `https://nominatim.openstreetmap.org/lookup?osm_ids=${encodeURIComponent(
+        osmIdParam
+      )}&format=json&extratags=1&addressdetails=1`,
+      {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'PrimeLeads-PrimeWebDesigns/1.0 (+https://primeleads.app)',
+          Accept: 'application/json',
+        },
+      }
+    );
+    if (res.ok) {
       const rows = (await res.json()) as NominatimResult[];
       for (const r of rows) {
         if (!r.osm_id || !r.osm_type) continue;
@@ -1546,11 +1531,11 @@ async function enrichElementsViaNominatimLookup(
           addr: r.address,
         });
       }
-    } catch {
-      // continue cleanly
-    } finally {
-      clearTimeout(timer);
     }
+  } catch {
+    // continue cleanly
+  } finally {
+    clearTimeout(timer);
   }
 
   if (extraByOsmKey.size === 0) return elements;
@@ -1600,7 +1585,7 @@ async function enrichGoogleLeadCoordinates(
         ((l.lat === centerLat && l.lon === centerLon) || (l.lat === 0 && l.lon === 0)) &&
         Boolean(l.address || (l.city && l.city.trim()))
     )
-    .slice(0, 18);
+    .slice(0, 8);
 
   if (candidates.length === 0) return filteredLeads;
 
@@ -1611,7 +1596,7 @@ async function enrichGoogleLeadCoordinates(
       try {
         const res = await fetch(
           `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&lat=${centerLat}&lon=${centerLon}&limit=1`,
-          { signal: AbortSignal.timeout(1800) }
+          { signal: AbortSignal.timeout(1200) }
         );
         if (!res.ok) return;
         const data = (await res.json()) as { features?: PhotonFeature[] };
@@ -1687,7 +1672,7 @@ async function enrichLeadsFromWebsites(
           !l.socials?.whatsapp ||
           l.websiteStatus === 'unknown')
     )
-    .slice(0, 32);
+    .slice(0, 10);
 
   if (targets.length === 0) return 0;
 
@@ -1697,7 +1682,7 @@ async function enrichLeadsFromWebsites(
     url: string
   ): Promise<{ html: string; finalUrl: string; status: number } | null> => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
+    const timer = setTimeout(() => controller.abort(), 1600);
     try {
       const res = await fetch(url, {
         signal: controller.signal,
@@ -1792,14 +1777,10 @@ async function enrichLeadsFromWebsites(
       !nextSocials.tiktok ||
       !nextSocials.whatsapp;
 
-    if (needsMoreContacts && scanned.contactPaths.length > 0) {
-      const subResults = await Promise.allSettled(
-        scanned.contactPaths.slice(0, 2).map((subUrl) => fetchHtmlSnippet(subUrl))
-      );
-      for (const r of subResults) {
-        if (r.status === 'fulfilled' && r.value && r.value.status < 400 && r.value.html) {
-          applyScan(scanHtmlForContacts(r.value.html, r.value.finalUrl));
-        }
+    if (needsMoreContacts && (!lead.phone || !lead.email) && scanned.contactPaths.length > 0) {
+      const subRes = await fetchHtmlSnippet(scanned.contactPaths[0]);
+      if (subRes && subRes.status < 400 && subRes.html) {
+        applyScan(scanHtmlForContacts(subRes.html, subRes.finalUrl));
       }
     }
 
@@ -1819,9 +1800,11 @@ async function enrichLeadsFromWebsites(
     }
   };
 
-  for (let i = 0; i < targets.length; i += 8) {
-    await Promise.allSettled(targets.slice(i, i + 8).map(crawlSingle));
-  }
+  // Run all targets concurrently capped by a strict 2.2s global budget so search returns rapidly
+  await Promise.race([
+    Promise.allSettled(targets.map(crawlSingle)),
+    new Promise<void>((resolve) => setTimeout(resolve, 2200)),
+  ]);
 
   return enrichedCount;
 }
@@ -1885,25 +1868,28 @@ export async function searchLeadsOverpass(params: {
   }
 
   if (!rawLeads) {
-    const nominatimMatches = await fetchNominatimPlaces(cityClean, countryCode, 6);
-
     let centerLat = typeof params.lat === 'number' && !Number.isNaN(params.lat) ? params.lat : 0;
     let centerLon = typeof params.lon === 'number' && !Number.isNaN(params.lon) ? params.lon : 0;
+    const hasPresetCoords = (centerLat !== 0 || centerLon !== 0) && cityClean.length > 0;
 
-    if (nominatimMatches.length > 0) {
-      const primary = nominatimMatches[0];
-      if (!centerLat && !centerLon) {
-        centerLat = parseFloat(primary.lat);
-        centerLon = parseFloat(primary.lon);
+    if (!hasPresetCoords) {
+      const nominatimMatches = await fetchNominatimPlaces(cityClean, countryCode, 6);
+
+      if (nominatimMatches.length > 0) {
+        const primary = nominatimMatches[0];
+        if (!centerLat && !centerLon) {
+          centerLat = parseFloat(primary.lat);
+          centerLon = parseFloat(primary.lon);
+        }
+        resolvedLocation = formatNominatimSuggestion(primary, 'match');
+        similarLocations = nominatimMatches
+          .slice(1)
+          .map((m) => formatNominatimSuggestion(m, 'match'));
+      } else if (!centerLat && !centerLon) {
+        throw new Error(
+          `Could not find "${cityClean}"${countryCode ? ` in selected country (${countryCode.toUpperCase()})` : ''}. Try a nearby city or switch country.`
+        );
       }
-      resolvedLocation = formatNominatimSuggestion(primary, 'match');
-      similarLocations = nominatimMatches
-        .slice(1)
-        .map((m) => formatNominatimSuggestion(m, 'match'));
-    } else if (!centerLat && !centerLon) {
-      throw new Error(
-        `Could not find "${cityClean}"${countryCode ? ` in selected country (${countryCode.toUpperCase()})` : ''}. Try a nearby city or switch country.`
-      );
     }
 
     if (!resolvedLocation) {
@@ -1948,36 +1934,61 @@ export async function searchLeadsOverpass(params: {
       clauses = tagClauses.join('\n  ');
     }
 
-    const mainQuery = `[out:json][timeout:6];\n(\n  ${clauses}\n);\nout center ${isWideRadius ? 120 : 90};`;
+    const mainQuery = `[out:json][timeout:5];\n(\n  ${clauses}\n);\nout center ${isWideRadius ? 120 : 90};`;
 
     const googleMapsPromise = useGoogleMapsWeb
-      ? searchRealBusinessesViaGoogleMapsAndWebDetailed({
-          city: resolvedLocation.name,
-          countryCode: effectiveCc,
-          niche: nicheClean,
-          lat: centerLat,
-          lon: centerLon,
-          radiusMeters: radius,
-          apiKey: params.geminiApiKey,
-        }).catch(() => ({
-          leads: [] as SearchLeadResult[],
-          quotaLimited: false,
-          groundingNote: undefined as string | undefined,
-        }))
+      ? Promise.race([
+          searchRealBusinessesViaGoogleMapsAndWebDetailed({
+            city: resolvedLocation.name,
+            countryCode: effectiveCc,
+            niche: nicheClean,
+            lat: centerLat,
+            lon: centerLon,
+            radiusMeters: radius,
+            apiKey: params.geminiApiKey,
+          }).catch(() => ({
+            leads: [] as SearchLeadResult[],
+            quotaLimited: false,
+            groundingNote: undefined as string | undefined,
+          })),
+          new Promise<{
+            leads: SearchLeadResult[];
+            quotaLimited: boolean;
+            groundingNote: string | undefined;
+          }>((resolve) =>
+            setTimeout(
+              () =>
+                resolve({
+                  leads: [],
+                  quotaLimited: false,
+                  groundingNote:
+                    'Google Maps grounding timed out — showing live OpenStreetMap & Photon leads.',
+                }),
+              9500
+            )
+          ),
+        ])
       : Promise.resolve({
           leads: [] as SearchLeadResult[],
           quotaLimited: false,
           groundingNote: undefined as string | undefined,
         });
 
-    const photonPromise = fetchPhotonPOIs({
+    // Overlap Photon POI lookup directly inside the parallel search wave so it never adds sequential wait
+    const photonEnrichedPromise = fetchPhotonPOIs({
       niche: nicheClean,
       city: resolvedLocation.name,
       countryCode: effectiveCc,
       lat: centerLat,
       lon: centerLon,
       radiusMeters: radius,
-    });
+    }).then(async (pRes) => ({
+      ok: pRes.ok,
+      elements:
+        pRes.elements.length > 0
+          ? await enrichElementsViaNominatimLookup(pRes.elements)
+          : pRes.elements,
+    }));
 
     const nominatimPoiPromise = fetchNominatimPOIs({
       niche: nicheClean,
@@ -2003,16 +2014,14 @@ export async function searchLeadsOverpass(params: {
     const [overpassElements, photonRes, nominatimPoiRes, googleRes, nearbyTowns] =
       await Promise.all([
         overpassPromise,
-        photonPromise,
+        photonEnrichedPromise,
         nominatimPoiPromise,
         googleMapsPromise,
         nearbyTownsPromise,
       ]);
 
     groundingNote = googleRes.groundingNote;
-
-    // Enrich Photon POIs that don't yet have contact tags via batch Nominatim lookup (up to 90 IDs)
-    const enrichedPhotonElements = await enrichElementsViaNominatimLookup(photonRes.elements);
+    const enrichedPhotonElements = photonRes.elements;
 
     const seenPlace = new Set<string>([
       resolvedLocation.name.toLowerCase(),

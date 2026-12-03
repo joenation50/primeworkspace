@@ -395,18 +395,22 @@ export function MarketerDashboardPage({
             <div className="text-[11px] text-slate-500 mt-1">Replied &amp; meetings</div>
           </div>
 
-          <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col justify-between">
+          <button
+            type="button"
+            onClick={() => onNavigate('/pipeline')}
+            className="text-left p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-blue-400 flex flex-col justify-between cursor-pointer"
+          >
             <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-              <span>Closed Won</span>
+              <span>Won Deals</span>
               <Kanban className="w-4 h-4 text-emerald-600" />
             </div>
             <div className="font-display text-2xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400 mt-2">
               {statusCounts.won ?? 0}
             </div>
             <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
-              {leads.length} total CRM leads
+              {leads.length} total leads saved
             </div>
-          </div>
+          </button>
         </div>
       </section>
 

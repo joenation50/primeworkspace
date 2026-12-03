@@ -4,11 +4,16 @@ import type {
   BuilderProject,
   CoachChatThread,
   DemoSite,
+  InvoiceRecord,
   Lead,
+  MonitoredSite,
   OutreachRecord,
   QuoteChatThread,
+  RetainerPlan,
   SequenceStep,
   SettingItem,
+  StudioAsset,
+  StudioComponentBlock,
   UserSettings,
 } from './types';
 
@@ -21,6 +26,11 @@ export class PrimeLeadsDB extends Dexie {
   builderProjects!: Table<BuilderProject, number>;
   coachChats!: Table<CoachChatThread, number>;
   quoteChats!: Table<QuoteChatThread, number>;
+  studioBlocks!: Table<StudioComponentBlock, number>;
+  studioAssets!: Table<StudioAsset, number>;
+  invoices!: Table<InvoiceRecord, number>;
+  retainers!: Table<RetainerPlan, number>;
+  monitoredSites!: Table<MonitoredSite, number>;
 
   constructor() {
     super('PrimeLeadsDB');
@@ -58,6 +68,21 @@ export class PrimeLeadsDB extends Dexie {
       coachChats: '++id, leadId, updatedAt, createdAt',
       quoteChats: '++id, leadId, updatedAt, createdAt',
     });
+    this.version(5).stores({
+      leads: '++id, osmId, name, category, niche, city, status, websiteStatus, nextFollowUpAt, createdAt',
+      outreach: '++id, leadId, type, createdAt',
+      demos: '++id, leadId, slug, status, expiresAt, createdAt',
+      sequences: '++id, leadId, step, dueAt, status',
+      settings: 'key',
+      builderProjects: '++id, slug, status, leadId, updatedAt, createdAt',
+      coachChats: '++id, leadId, updatedAt, createdAt',
+      quoteChats: '++id, leadId, updatedAt, createdAt',
+      studioBlocks: '++id, name, category, createdAt',
+      studioAssets: '++id, name, role, createdAt',
+      invoices: '++id, invoiceNumber, leadId, status, dueAt, createdAt',
+      retainers: '++id, leadId, status, nextBillingAt, createdAt',
+      monitoredSites: '++id, leadId, projectId, status, lastCheckedAt, createdAt',
+    });
   }
 }
 
@@ -66,6 +91,10 @@ export const db = new PrimeLeadsDB();
 export const DEFAULT_SETTINGS: UserSettings = {
   myName: 'Joseph',
   agencyName: 'PrimeWeb Designs',
+  agencyLogo: '',
+  agencyEmail: '',
+  agencyAddress: '',
+  paymentInstructions: '',
   serviceDescription:
     'At PrimeWeb Designs, we build fast, mobile-first websites for local businesses that turn Google Maps visitors into paying customers, delivered in 7 days.',
   myWhatsApp: '',
@@ -90,6 +119,10 @@ export async function getUserSettings(): Promise<UserSettings> {
   return {
     myName,
     agencyName: map.get('agencyName') ?? DEFAULT_SETTINGS.agencyName,
+    agencyLogo: map.get('agencyLogo') ?? '',
+    agencyEmail: map.get('agencyEmail') ?? '',
+    agencyAddress: map.get('agencyAddress') ?? '',
+    paymentInstructions: map.get('paymentInstructions') ?? '',
     serviceDescription:
       map.get('serviceDescription') ?? DEFAULT_SETTINGS.serviceDescription,
     myWhatsApp,

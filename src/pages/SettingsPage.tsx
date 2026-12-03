@@ -3,10 +3,12 @@ import {
   ArrowLeft,
   Check,
   Download,
+  ImagePlus,
   Loader2,
   ShieldCheck,
   Trash2,
   UserPlus,
+  X,
 } from 'lucide-react';
 import {
   db,
@@ -15,6 +17,7 @@ import {
   saveUserSettings,
 } from '../lib/db';
 import { formatShortDate } from '../lib/format';
+import { PRIMEWEB_LOGO_DATA_URL } from '../lib/billing';
 import { apiFetch, useAuth } from '../lib/session';
 
 interface SettingsPageProps {
@@ -43,6 +46,12 @@ export function SettingsPage({ theme, onSetTheme, onNavigate }: SettingsPageProp
 
   const [myName, setMyName] = useState(DEFAULT_SETTINGS.myName);
   const [agencyName, setAgencyName] = useState(DEFAULT_SETTINGS.agencyName);
+  const [agencyLogo, setAgencyLogo] = useState(DEFAULT_SETTINGS.agencyLogo || '');
+  const [agencyEmail, setAgencyEmail] = useState(DEFAULT_SETTINGS.agencyEmail || '');
+  const [agencyAddress, setAgencyAddress] = useState(DEFAULT_SETTINGS.agencyAddress || '');
+  const [paymentInstructions, setPaymentInstructions] = useState(
+    DEFAULT_SETTINGS.paymentInstructions || ''
+  );
   const [serviceDescription, setServiceDescription] = useState(
     DEFAULT_SETTINGS.serviceDescription
   );
@@ -63,6 +72,10 @@ export function SettingsPage({ theme, onSetTheme, onNavigate }: SettingsPageProp
     getUserSettings().then((s) => {
       setMyName(s.myName);
       setAgencyName(s.agencyName);
+      setAgencyLogo(s.agencyLogo || '');
+      setAgencyEmail(s.agencyEmail || '');
+      setAgencyAddress(s.agencyAddress || '');
+      setPaymentInstructions(s.paymentInstructions || '');
       setServiceDescription(s.serviceDescription);
       setMyWhatsApp(s.myWhatsApp);
       setSignature(s.signature);
@@ -81,11 +94,55 @@ export function SettingsPage({ theme, onSetTheme, onNavigate }: SettingsPageProp
       .finally(() => setTeamLoading(false));
   }, [isAdmin]);
 
+  const handleLogoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const raw = String(reader.result || '');
+      if (file.type === 'image/svg+xml' || raw.length < 180000) {
+        setAgencyLogo(raw);
+        return;
+      }
+      const img = new Image();
+      img.onload = () => {
+        const maxDim = 420;
+        let { width, height } = img;
+        if (width > maxDim || height > maxDim) {
+          if (width >= height) {
+            height = Math.round((height * maxDim) / width);
+            width = maxDim;
+          } else {
+            width = Math.round((width * maxDim) / height);
+            height = maxDim;
+          }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, width, height);
+          setAgencyLogo(canvas.toDataURL('image/png'));
+        } else {
+          setAgencyLogo(raw);
+        }
+      };
+      img.src = raw;
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     await saveUserSettings({
       myName: myName.trim() || DEFAULT_SETTINGS.myName,
       agencyName: agencyName.trim() || DEFAULT_SETTINGS.agencyName,
+      agencyLogo,
+      agencyEmail: agencyEmail.trim(),
+      agencyAddress: agencyAddress.trim(),
+      paymentInstructions: paymentInstructions.trim(),
       serviceDescription: serviceDescription.trim(),
       myWhatsApp: myWhatsApp.trim(),
       signature: signature.trim(),
@@ -279,6 +336,94 @@ export function SettingsPage({ theme, onSetTheme, onNavigate }: SettingsPageProp
             className="w-full p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm"
           />
         </div>
+
+        {isAdmin && (
+          <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-4">
+            <div>
+              <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                Invoice Receipt Branding &amp; Logo Watermark
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                Your logo appears in the invoice header and softly centered at the back of every printable receipt.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4">
+              <div className="w-16 h-16 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 flex items-center justify-center overflow-hidden shrink-0">
+                <img
+                  src={agencyLogo || PRIMEWEB_LOGO_DATA_URL}
+                  alt="Studio logo"
+                  className="w-full h-full object-contain p-1.5"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="min-h-[38px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
+                  <ImagePlus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>{agencyLogo ? 'Change Logo' : 'Upload Logo (PNG / SVG)'}</span>
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                    onChange={handleLogoFileChange}
+                    className="hidden"
+                  />
+                </label>
+                {agencyLogo && (
+                  <button
+                    type="button"
+                    onClick={() => setAgencyLogo('')}
+                    className="min-h-[38px] px-3 rounded-xl text-xs font-medium text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Remove</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="set-agency-email" className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1.5">
+                  Studio Billing Email
+                </label>
+                <input
+                  id="set-agency-email"
+                  type="email"
+                  value={agencyEmail}
+                  onChange={(e) => setAgencyEmail(e.target.value)}
+                  placeholder="billing@yourstudio.com"
+                  className="w-full min-h-[42px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm"
+                />
+              </div>
+              <div>
+                <label htmlFor="set-agency-addr" className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1.5">
+                  Studio City / Address
+                </label>
+                <input
+                  id="set-agency-addr"
+                  type="text"
+                  value={agencyAddress}
+                  onChange={(e) => setAgencyAddress(e.target.value)}
+                  placeholder="London, UK / Remote Studio"
+                  className="w-full min-h-[42px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="set-pay-inst" className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1.5">
+                Default Bank / Direct Payment Instructions (shown on receipts &amp; emails)
+              </label>
+              <textarea
+                id="set-pay-inst"
+                rows={2}
+                value={paymentInstructions}
+                onChange={(e) => setPaymentInstructions(e.target.value)}
+                placeholder="Bank Transfer / Wise / Paystack account details..."
+                className="w-full p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs leading-relaxed"
+              />
+            </div>
+          </div>
+        )}
 
         <div>
           <span className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1.5">

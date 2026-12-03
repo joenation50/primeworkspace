@@ -26,6 +26,7 @@ import {
   askBackendHostingAssistant,
   clarifyWebsiteRequirements,
   coachProspectReply,
+  configureRuntimeGeminiEnv,
   editStudioWebsite,
   generateAiSwotAnalysis,
   generateDemoCopy,
@@ -39,7 +40,7 @@ import {
 import { fetchDemoImages } from '../../src/lib/images';
 import { searchLeadsOverpass, suggestLocations } from '../../src/lib/osm';
 import { endExternalHostPreview, publishToExternalHost } from '../../src/lib/ship';
-import { buildDataDrivenSwot } from '../../src/lib/swot';
+import { checkLiveWebsiteHealth } from '../../src/lib/agency-server';
 import type {
   BrandColorsConfig,
   BrandPalette,
@@ -63,6 +64,11 @@ interface KVNamespace {
 interface Env extends AuthEnvLike {
   DEMOS?: KVNamespace;
   GEMINI_API_KEY?: string;
+  GEMINI_API_KEYS?: string;
+  GEMINI_API_KEY_2?: string;
+  GEMINI_API_KEY_3?: string;
+  GEMINI_API_KEY_4?: string;
+  GEMINI_API_KEY_5?: string;
 }
 
 interface EventContext {
@@ -130,6 +136,7 @@ export async function onRequest(context: EventContext): Promise<Response> {
   const method = request.method.toUpperCase();
   const isHttps = url.protocol === 'https:';
   const authKv = makeAuthKv(env);
+  configureRuntimeGeminiEnv(env as unknown as Record<string, unknown>);
 
   try {
     // 0. Auth & Session routes
@@ -371,18 +378,11 @@ export async function onRequest(context: EventContext): Promise<Response> {
       if (!body.leadData?.name?.trim()) {
         return json({ error: 'Lead data is required.' }, 400);
       }
-      if (!env.GEMINI_API_KEY) {
-        return json({ swot: buildDataDrivenSwot(body.leadData) });
-      }
-      try {
-        const swot = await generateAiSwotAnalysis({
-          lead: body.leadData,
-          apiKey: env.GEMINI_API_KEY,
-        });
-        return json({ swot });
-      } catch {
-        return json({ swot: buildDataDrivenSwot(body.leadData) });
-      }
+      const swot = await generateAiSwotAnalysis({
+        lead: body.leadData,
+        apiKey: env.GEMINI_API_KEY,
+      });
+      return json({ swot });
     }
 
     // 3. POST /api/audit
@@ -1149,6 +1149,16 @@ export async function onRequest(context: EventContext): Promise<Response> {
         apiKey: env.GEMINI_API_KEY,
       });
       return json({ answer });
+    }
+
+    // 10. Website Uptime & SSL Monitor Check
+    if (method === 'POST' && path === '/api/monitor/check') {
+      const body = (await request.json().catch(() => ({}))) as { url?: string };
+      if (!body.url?.trim()) {
+        return json({ error: 'Website URL is required.' }, 400);
+      }
+      const report = await checkLiveWebsiteHealth(body.url);
+      return json({ report });
     }
 
     return json({ error: 'Not found' }, 404);
